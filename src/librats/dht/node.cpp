@@ -231,7 +231,7 @@ void Node::bootstrap(const std::vector<Address>& nodes, TimePoint now) {
 }
 
 void Node::find_peers(const InfoHash& info_hash, FindPeers::PeersCallback on_peers,
-                      FindPeers::DoneCallback on_done, TimePoint now) {
+                      FindPeers::DoneCallback on_done, TimePoint now, DhtScrapeCallback scrape) {
     // Peers as they arrive — the actual endpoints, so progress is visible mid-lookup.
     auto peers = [this, info_hash, cb = std::move(on_peers)](const std::vector<Address>& fresh) {
         LOG_DEBUG("dht.find", "find_peers " << short_hex(info_hash) << ": +" << fresh.size()
@@ -248,6 +248,7 @@ void Node::find_peers(const InfoHash& info_hash, FindPeers::PeersCallback on_pee
     };
     auto lookup = std::make_unique<FindPeers>(table_, rpc_, self_, info_hash,
                                               std::move(peers), std::move(done));
+    lookup->set_scrape_callback(std::move(scrape));
     LOG_DEBUG("dht.find", "find_peers " << short_hex(info_hash) << " L" << lookup->id()
                           << " started (table=" << table_.size() << ")");
     start_lookup(std::move(lookup), now);

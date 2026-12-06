@@ -38,6 +38,7 @@ set(RATS_EXAMPLES
     05_dht_discovery.cpp
     07_backpressure.cpp
     08_full_chat.cpp
+    09_dht_scrape_probe.cpp
 )
 
 # Examples that require the BitTorrent subsystem (RATS_SEARCH_FEATURES).

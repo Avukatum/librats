@@ -11,6 +11,7 @@
  */
 
 #include "librats/dht/id.h"
+#include "librats/dht/scrape.h"
 #include "librats/dht/observer.h"
 #include "librats/dht/traversal.h"
 
@@ -36,6 +37,8 @@ public:
 
     void got_peers(const std::vector<Address>& peers);          // from a values reply
     void got_token(const NodeId& id, const std::string& token); // from a node's reply
+    void set_scrape_callback(DhtScrapeCallback cb) { scrape_callback_ = std::move(cb); }
+    void got_scrape(const KrpcMessage& msg);
 
     // BEP 32: which node families to ask for ("n4" / "n6"). Empty = unspecified.
     void set_want(std::vector<std::string> want) { want_ = std::move(want); }
@@ -55,6 +58,8 @@ private:
     DoneCallback  on_done_;
     std::vector<Address> peers_;        // all unique peers found
     std::vector<std::string> want_;     // BEP 32 family hint for our queries
+    DhtScrapeCallback scrape_callback_;
+    ScrapeAccumulator scrape_;
 };
 
 class FindPeersObserver : public TraversalObserver {

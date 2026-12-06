@@ -253,6 +253,10 @@ bool DhtClient::bootstrap(const std::vector<HostEndpoint>& bootstrap_nodes) {
 }
 
 bool DhtClient::find_peers(const InfoHash& info_hash, PeerDiscoveryCallback callback) {
+    return find_peers(info_hash, std::move(callback), {});
+}
+
+bool DhtClient::find_peers(const InfoHash& info_hash, PeerDiscoveryCallback callback, DhtScrapeCallback scrape) {
     const auto lock = impl_->lock_lifetime();
     if (!impl_->running.load()) return false;
     // A user callback runs on the loop thread, so a throw would take the whole DHT
@@ -261,7 +265,7 @@ bool DhtClient::find_peers(const InfoHash& info_hash, PeerDiscoveryCallback call
         if (!cb) return;
         try { cb(p, h); } catch (...) {}
     };
-    impl_->runner->post([this, info_hash, callback, safe] {
+    impl_->runner->post([this, info_hash, callback, safe, scrape] {
         // Dedup: callers (dht_discovery / bt_client) re-issue find_peers on a refresh
         // timer that fires far faster than a lookup completes (~25s in the wild), so
         // without this they pile up into many concurrent identical traversals hammering
@@ -276,7 +280,7 @@ bool DhtClient::find_peers(const InfoHash& info_hash, PeerDiscoveryCallback call
             info_hash,
             [callback, info_hash, safe](const std::vector<Address>& p) { safe(callback, p, info_hash); },
             [callback, info_hash, safe](const std::vector<Address>& all) { safe(callback, all, info_hash); },
-            Impl::now());
+            Impl::now(), scrape);
     });
     return true;
 }
