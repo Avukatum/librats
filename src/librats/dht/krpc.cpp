@@ -168,6 +168,7 @@ BencodeValue KrpcProtocol::encode_query(const KrpcMessage& message) {
             break;
         case KrpcQueryType::GetPeers:
             args["info_hash"] = BencodeValue(node_id_to_string(message.info_hash));
+            if (message.scrape) args["scrape"] = BencodeValue(int64_t{1});
             break;
         case KrpcQueryType::AnnouncePeer:
             args["info_hash"] = BencodeValue(node_id_to_string(message.info_hash));
@@ -345,6 +346,9 @@ std::unique_ptr<KrpcMessage> KrpcProtocol::decode_query(const BencodeValue& data
             if (args.has_key("info_hash")) {
                 message->info_hash = string_to_node_id(args["info_hash"].as_string());
             }
+            if (const auto* v = args.find("scrape")) {
+                message->scrape = v->is_integer() && v->as_integer() == 1;
+            }
             break;
         case KrpcQueryType::AnnouncePeer:
             if (args.has_key("info_hash")) {
@@ -394,6 +398,14 @@ std::unique_ptr<KrpcMessage> KrpcProtocol::decode_response(const BencodeValue& d
         message->nodes.insert(message->nodes.end(), nodes6.begin(), nodes6.end());
     }
     
+    // BEP 33: ignore malformed or absent filters; do not break ordinary peer lookup.
+    for (auto entry : {std::make_pair("BFsd", &message->BFsd),
+                       std::make_pair("BFpe", &message->BFpe)}) {
+        const auto* v = response.find(entry.first);
+        if (v && v->is_string() && v->as_string().size() == 256)
+            *entry.second = v->as_string();
+    }
+
     // Parse peers if present
     if (response.has_key("values")) {
         const BencodeValue& values = response["values"];

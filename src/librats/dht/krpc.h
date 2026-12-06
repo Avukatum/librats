@@ -74,11 +74,14 @@ struct KrpcMessage {
     // BEP 32: requested node families for queries ("n4" and/or "n6").
     // Empty means "no want specified" (responder defaults to the family the request arrived on).
     std::vector<std::string> want;
+    bool scrape = false; // BEP 33: request Bloom filters with get_peers
 
     // For responses
     NodeId response_id;
     std::vector<KrpcNode> nodes;  // may mix IPv4/IPv6 nodes; encoder splits into nodes/nodes6
     std::vector<Address> peers;
+    std::string BFsd; // empty if missing/invalid; otherwise 256 raw bytes
+    std::string BFpe;
 
     // BEP 42: top-level "ip" field (compact ip+port).
     // On responses we SEND: the requester's external address, so they can learn how the

@@ -18,6 +18,7 @@
 #include "librats/core/address.h"
 #include "librats/core/host_endpoint.h"
 #include "librats/core/socket.h"   // AddressFamily
+#include "librats/dht/scrape.h"
 #include "librats/dht/krpc.h"      // KrpcProtocol/KrpcMessage (wire format, used by tests)
 
 #include <array>
@@ -65,6 +66,8 @@ public:
 
     bool bootstrap(const std::vector<HostEndpoint>& bootstrap_nodes);
     bool find_peers(const InfoHash& info_hash, PeerDiscoveryCallback callback);
+    // Opt-in BEP 33 on the same lookup. Stats callback runs on the DHT loop.
+    bool find_peers(const InfoHash& info_hash, PeerDiscoveryCallback callback, DhtScrapeCallback scrape);
     bool announce_peer(const InfoHash& info_hash, uint16_t port = 0, PeerDiscoveryCallback callback = nullptr);
     void cancel_search(const InfoHash& info_hash);
 

@@ -62,7 +62,7 @@ public:
     // spider crawl when its frontier empties — can reuse it instead of unresolved hostnames.
     void set_bootstrap_nodes(std::vector<Address> nodes) { bootstrap_nodes_ = std::move(nodes); }
     void find_peers(const InfoHash& info_hash, FindPeers::PeersCallback on_peers,
-                    FindPeers::DoneCallback on_done, TimePoint now);
+                    FindPeers::DoneCallback on_done, TimePoint now, DhtScrapeCallback scrape = {});
     void announce_peer(const InfoHash& info_hash, uint16_t port, bool implied_port,
                        FindPeers::PeersCallback on_peers, FindPeers::DoneCallback on_done, TimePoint now);
     void cancel_lookup(const InfoHash& info_hash);                       // drop active lookups for it
