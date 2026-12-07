@@ -693,11 +693,12 @@ void Node::spider_walk(TimePoint now, bool sample) {
             spider_absorb(m, ep);
             if (m.sample_interval < 0) return; // legacy find_node-like reply
             sample_not_before_[ep.ip] = now_ + std::chrono::seconds((std::max)(300, m.sample_interval));
-            LOG_DEBUG("dht", "BEP51: received " << m.samples.size() << " samples (node has " << m.sample_num << ")");
+            LOG_INFO("dht", "BEP51: received " << m.samples.size() << " samples (node has " << m.sample_num << ")");
             if (spider_announce_) for (const auto& hash : m.samples)
                 spider_announce_(hash, Address{});
         });
-    rpc_.invoke(sq, target.endpoint, sample_obs, now);
+    if (rpc_.invoke(sq, target.endpoint, sample_obs, now))
+        LOG_INFO("dht", "BEP51: request sent");
 }
 
 #endif  // RATS_SEARCH_FEATURES
