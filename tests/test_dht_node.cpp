@@ -200,3 +200,348 @@ TEST(DhtNode, BootstrapQueriesRouter) {
     EXPECT_EQ(q->query_type, KrpcQueryType::GetPeers);
     EXPECT_EQ(q->info_hash, node.self());  // a self-targeted lookup
 }
+
+namespace {
+// Inject a response from a remote BEP 33 server. The library implements the
+// client side only, so its normal response encoder does not emit Bloom filters.
+std::vector<uint8_t> enc_scrape(const KrpcMessage& reply) {
+    auto root = librats::bencode::decode(enc(reply));
+    root["r"]["BFsd"] = librats::BencodeValue(reply.BFsd);
+    root["r"]["BFpe"] = librats::BencodeValue(reply.BFpe);
+    return root.encode();
+}
+} // namespace
+
+TEST(DhtNode, Bep33PassiveCacheAvoidsExtraQueries) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    const auto hash = nid(0x55);
+    const Address seed("10.0.0.1", 1);
+    node.routing_table().node_seen(nid(0xF0), seed, 20);
+    node.prepare_scrape(hash, at(0));
+    node.set_scrape_peer_available(hash, true, at(0));
+    EXPECT_TRUE(tp.sent.empty());
+    node.find_peers(hash, {}, {}, at(0));
+    auto q = to_ep(tp, seed);
+    ASSERT_NE(q, nullptr);
+    EXPECT_TRUE(q->scrape);
+    auto reply = KrpcProtocol::create_get_peers_response(q->transaction_id, nid(0xF0), {}, "tok");
+    reply.BFsd = std::string(256, '\0');
+    reply.BFsd[0] = 3;
+    reply.BFpe = std::string(256, '\0');
+    node.on_datagram(enc_scrape(reply), seed, at(1));
+    // Removal of the temporary magnet must not lose the collected sample.
+    node.cancel_lookup(hash);
+    tp.clear();
+    int calls = 0;
+    node.request_scrape(hash, [&](const librats::DhtScrapeStats& stats) {
+        ++calls;
+        EXPECT_EQ(stats.responses, 1u);
+        EXPECT_TRUE(stats.seeders && *stats.seeders > 0);
+        EXPECT_TRUE(stats.leechers && *stats.leechers == 0);
+    }, at(1));
+    EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(tp.sent.empty());
+}
+
+TEST(DhtNode, Bep33JoinsActiveSearchAndSurvivesMetadataRemoval) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    const auto hash = nid(0x55);
+    const Address seed("10.0.0.1", 1);
+    node.routing_table().node_seen(nid(0xF0), seed, 20);
+    node.prepare_scrape(hash, at(0));
+    node.set_scrape_peer_available(hash, true, at(0));
+    int peer_calls = 0;
+    node.find_peers(hash, [&](const std::vector<Address>&) { ++peer_calls; }, {}, at(0));
+    auto q = to_ep(tp, seed);
+    ASSERT_NE(q, nullptr);
+    EXPECT_TRUE(q->scrape);
+    tp.clear();
+    int calls = 0;
+    auto receive = [&](const librats::DhtScrapeStats& stats) {
+        ++calls;
+        EXPECT_EQ(stats.responses, 1u);
+    };
+    node.request_scrape(hash, receive, at(0));
+    node.request_scrape(hash, receive, at(0));
+    node.cancel_lookup(hash);
+    EXPECT_TRUE(tp.sent.empty());
+    EXPECT_TRUE(node.lookup_active(hash, false));
+    auto reply = KrpcProtocol::create_get_peers_response(q->transaction_id, nid(0xF0), {Address("5.5.5.5", 10)}, "tok");
+    reply.BFsd = std::string(256, '\0');
+    reply.BFpe = std::string(256, '\0');
+    node.on_datagram(enc_scrape(reply), seed, at(1));
+    EXPECT_EQ(calls, 2);
+    EXPECT_EQ(peer_calls, 0);
+    EXPECT_TRUE(tp.sent.empty());
+}
+
+TEST(DhtNode, Bep33LateSubscriptionFallsBackOnlyAfterOriginalSearch) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    const auto hash = nid(0x55);
+    const Address seed("10.0.0.1", 1);
+    node.routing_table().node_seen(nid(0xF0), seed, 20);
+    node.find_peers(hash, {}, {}, at(0));
+    auto q = to_ep(tp, seed);
+    ASSERT_NE(q, nullptr);
+    EXPECT_FALSE(q->scrape); // no opt-in: ordinary behavior
+    tp.clear();
+    int calls = 0;
+    node.request_scrape(hash, [&](const librats::DhtScrapeStats& stats) {
+        ++calls;
+        EXPECT_EQ(stats.responses, 0u);
+        EXPECT_FALSE(stats.seeders);
+        EXPECT_FALSE(stats.leechers);
+    }, at(0));
+    EXPECT_TRUE(tp.sent.empty());
+    node.on_datagram(enc(KrpcProtocol::create_get_peers_response(q->transaction_id, nid(0xF0), {}, "tok")), seed, at(1));
+    EXPECT_EQ(calls, 0);
+    node.tick(at(1));
+    q = to_ep(tp, seed);
+    ASSERT_NE(q, nullptr);
+    EXPECT_TRUE(q->scrape);
+    tp.clear();
+    // A legacy node without Bloom filters is unknown, not zero; no retry loop.
+    node.on_datagram(enc(KrpcProtocol::create_get_peers_response(q->transaction_id, nid(0xF0), {}, "tok")), seed, at(2));
+    node.tick(at(2));
+    EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(tp.sent.empty());
+}
+
+TEST(DhtNode, Bep33CancelledAnnounceFallsBackWithoutAnnouncing) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    const auto hash = nid(0x55);
+    const Address seed("10.0.0.1", 1);
+    node.routing_table().node_seen(nid(0xF0), seed, 20);
+    node.prepare_scrape(hash, at(0));
+    node.set_scrape_peer_available(hash, true, at(0));
+    node.announce_peer(hash, 6881, false, {}, {}, at(0));
+    auto q = to_ep(tp, seed);
+    ASSERT_NE(q, nullptr);
+    EXPECT_TRUE(q->scrape);
+    tp.clear();
+    int calls = 0;
+    node.request_scrape(hash, [&](const librats::DhtScrapeStats& stats) {
+        ++calls;
+        EXPECT_EQ(stats.responses, 1u);
+    }, at(0));
+    EXPECT_TRUE(tp.sent.empty());
+    node.cancel_lookup(hash);
+    EXPECT_FALSE(node.lookup_active(hash, true));
+    EXPECT_TRUE(node.lookup_active(hash, false));
+    q = to_ep(tp, seed);
+    ASSERT_NE(q, nullptr);
+    EXPECT_TRUE(q->scrape);
+    tp.clear();
+    auto reply = KrpcProtocol::create_get_peers_response(q->transaction_id, nid(0xF0), {}, "tok");
+    reply.BFsd = std::string(256, '\0');
+    reply.BFpe = std::string(256, '\0');
+    node.on_datagram(enc_scrape(reply), seed, at(1));
+    EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(tp.sent.empty()); // no announce_peer was sent by the fallback
+}
+
+TEST(DhtNode, Bep33PreservesPartialSampleOnCancel) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    const auto hash = nid(0x55);
+    const Address first("10.0.0.1", 1), second("10.0.0.2", 2);
+    node.routing_table().node_seen(nid(0xF0), first, 20);
+    node.routing_table().node_seen(nid(0xE0), second, 20);
+    node.prepare_scrape(hash, at(0));
+    node.set_scrape_peer_available(hash, true, at(0));
+    node.find_peers(hash, {}, {}, at(0));
+    auto q = to_ep(tp, first);
+    ASSERT_NE(q, nullptr);
+    auto reply = KrpcProtocol::create_get_peers_response(q->transaction_id, nid(0xF0), {}, "tok");
+    reply.BFsd = std::string(256, '\0');
+    reply.BFsd[0] = 3;
+    reply.BFpe = std::string(256, '\0');
+    node.on_datagram(enc_scrape(reply), first, at(1));
+    EXPECT_TRUE(node.lookup_active(hash, false));
+    node.cancel_lookup(hash);
+    tp.clear();
+    int calls = 0;
+    node.request_scrape(hash, [&](const librats::DhtScrapeStats& stats) {
+        ++calls;
+        EXPECT_EQ(stats.responses, 1u);
+        EXPECT_FALSE(stats.completed);
+    }, at(1));
+    EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(tp.sent.empty());
+}
+
+TEST(DhtNode, Bep33StatisticsOnlyDoesNotBlockNormalPeerSearch) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    const auto hash = nid(0x55);
+    const Address seed("10.0.0.1", 1);
+    node.routing_table().node_seen(nid(0xF0), seed, 20);
+    int calls = 0, peer_calls = 0;
+    node.request_scrape(hash, [&](const librats::DhtScrapeStats&) { ++calls; }, at(0));
+    auto sq = to_ep(tp, seed);
+    ASSERT_NE(sq, nullptr);
+    EXPECT_TRUE(sq->scrape);
+    EXPECT_FALSE(node.peer_lookup_active(hash));
+    tp.clear();
+    node.find_peers(hash, [&](const std::vector<Address>& peers) {
+        peer_calls += static_cast<int>(peers.size());
+    }, {}, at(0));
+    auto pq = to_ep(tp, seed);
+    ASSERT_NE(pq, nullptr);
+    EXPECT_FALSE(pq->scrape);
+    EXPECT_TRUE(node.peer_lookup_active(hash));
+    auto reply = KrpcProtocol::create_get_peers_response(sq->transaction_id, nid(0xF0), {}, "tok");
+    reply.BFsd = std::string(256, '\0');
+    reply.BFpe = std::string(256, '\0');
+    node.on_datagram(enc_scrape(reply), seed, at(1));
+    node.on_datagram(enc(KrpcProtocol::create_get_peers_response(pq->transaction_id, nid(0xF0),
+        {Address("5.5.5.5", 10)}, "tok")), seed, at(1));
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(peer_calls, 1);
+}
+
+TEST(DhtNode, Bep33PreparedHashWithoutMetadataSourceUsesNormalRequests) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    const auto hash = nid(0x55);
+    const Address seed("10.0.0.1", 1);
+    node.routing_table().node_seen(nid(0xF0), seed, 20);
+    node.prepare_scrape(hash, at(0));
+    node.find_peers(hash, {}, {}, at(0));
+    auto q = to_ep(tp, seed);
+    ASSERT_NE(q, nullptr);
+    EXPECT_FALSE(q->scrape);
+}
+
+TEST(DhtNode, Bep33WorkingSourceStillUsesNormalRequests) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    const auto hash = nid(0x55);
+    node.routing_table().node_seen(nid(0xF0), Address("10.0.0.1", 1), 20);
+    node.routing_table().node_seen(nid(0xE0), Address("10.0.0.2", 2), 20);
+    node.prepare_scrape(hash, at(0));
+    node.set_scrape_peer_available(hash, true, at(0));
+    int peers = 0;
+    node.find_peers(hash, [&](const std::vector<Address>& p) { peers += static_cast<int>(p.size()); }, {}, at(0));
+    auto packets = tp.sent;
+    int normal = 0, scrape = 0;
+    for (const auto& packet : packets) {
+        auto q = dec(packet.second);
+        if (!q || q->query_type != KrpcQueryType::GetPeers) continue;
+        auto id = packet.first.port == 1 ? nid(0xF0) : nid(0xE0);
+        if (q->scrape) {
+            ++scrape;
+            // libtorrent-style response: filters but NO values.
+            auto reply = KrpcProtocol::create_get_peers_response(q->transaction_id, id, {}, "tok");
+            reply.BFsd = std::string(256, '\0');
+            reply.BFpe = std::string(256, '\0');
+            node.on_datagram(enc_scrape(reply), packet.first, at(1));
+        } else {
+            ++normal;
+            node.on_datagram(enc(KrpcProtocol::create_get_peers_response(q->transaction_id, id,
+                {Address("5.5.5.5", 10)}, "tok")), packet.first, at(1));
+        }
+    }
+    EXPECT_EQ(normal, 1);
+    EXPECT_EQ(scrape, 1);
+    EXPECT_EQ(peers, 1);
+}
+
+TEST(DhtNode, Bep33LostMetadataSourceRestoresNormalQueries) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    const auto hash = nid(0x55);
+    const Address seed("10.0.0.1", 1);
+    node.routing_table().node_seen(nid(0xF0), seed, 20);
+    node.prepare_scrape(hash, at(0));
+    node.set_scrape_peer_available(hash, true, at(0));
+    node.set_scrape_peer_available(hash, false, at(0));
+    node.find_peers(hash, {}, {}, at(0));
+    auto q = to_ep(tp, seed);
+    ASSERT_NE(q, nullptr);
+    EXPECT_FALSE(q->scrape);
+}
+
+TEST(DhtNode, Bep33CompletedWithoutFiltersIsNotImmediatelyRepeated) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    const auto hash = nid(0x55);
+    const Address seed("10.0.0.1", 1);
+    node.routing_table().node_seen(nid(0xF0), seed, 20);
+    node.prepare_scrape(hash, at(0));
+    node.set_scrape_peer_available(hash, true, at(0));
+    node.find_peers(hash, {}, {}, at(0));
+    auto q = to_ep(tp, seed);
+    ASSERT_NE(q, nullptr);
+    EXPECT_TRUE(q->scrape);
+    node.on_datagram(enc(KrpcProtocol::create_get_peers_response(q->transaction_id, nid(0xF0), {}, "tok")), seed, at(1));
+    node.tick(at(1));
+    tp.clear();
+    int calls = 0;
+    node.request_scrape(hash, [&](const librats::DhtScrapeStats& stats) {
+        ++calls;
+        EXPECT_TRUE(stats.completed);
+        EXPECT_TRUE(stats.requested);
+        EXPECT_EQ(stats.responses, 0u);
+    }, at(1));
+    EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(tp.sent.empty());
+}
+
+TEST(DhtNode, Bep33LateQueueRequestReusesPendingPassiveSearch) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    const auto hash = nid(0x55);
+    const Address seed("10.0.0.1", 1);
+    node.routing_table().node_seen(nid(0xF0), seed, 20);
+    node.prepare_scrape(hash, at(0));
+    node.set_scrape_peer_available(hash, true, at(0));
+    node.find_peers(hash, {}, {}, at(0));
+    auto q = to_ep(tp, seed);
+    ASSERT_NE(q, nullptr);
+    EXPECT_TRUE(q->scrape);
+    tp.clear();
+    // Magnet removal can precede the Qt indexing callback.
+    node.cancel_lookup(hash);
+    EXPECT_TRUE(node.lookup_active(hash, false));
+    EXPECT_FALSE(node.peer_lookup_active(hash));
+    int calls = 0;
+    node.request_scrape(hash, [&](const librats::DhtScrapeStats& stats) {
+        ++calls;
+        EXPECT_EQ(stats.responses, 1u);
+    }, at(0));
+    EXPECT_TRUE(tp.sent.empty());
+    auto reply = KrpcProtocol::create_get_peers_response(q->transaction_id, nid(0xF0), {}, "tok");
+    reply.BFsd = std::string(256, '\0');
+    reply.BFpe = std::string(256, '\0');
+    node.on_datagram(enc_scrape(reply), seed, at(1));
+    EXPECT_EQ(calls, 1);
+    EXPECT_TRUE(tp.sent.empty());
+}
+
+TEST(DhtNode, Bep33SubscriberDoesNotChangeNormalPeerSearch) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    const auto hash = nid(0x55);
+    const Address first("10.0.0.1", 1), second("10.0.0.2", 2);
+    node.routing_table().node_seen(nid(0xF0), first, 20);
+    node.prepare_scrape(hash, at(0));
+    node.find_peers(hash, {}, {}, at(0));
+    auto q = to_ep(tp, first);
+    ASSERT_NE(q, nullptr);
+    EXPECT_FALSE(q->scrape);
+    node.request_scrape(hash, [](const librats::DhtScrapeStats&) {}, at(0));
+    tp.clear();
+    KrpcNode n;
+    n.id = nid(0x50);
+    n.ip = second.ip;
+    n.port = second.port;
+    node.on_datagram(enc(KrpcProtocol::create_get_peers_response_with_nodes(q->transaction_id, nid(0xF0), {n}, "tok")), first, at(1));
+    q = to_ep(tp, second);
+    ASSERT_NE(q, nullptr);
+    EXPECT_FALSE(q->scrape);
+}

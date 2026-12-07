@@ -348,6 +348,10 @@ void Client::connect_peer_tcp(Torrent& torrent, const PeerList::Endpoint& endpoi
     });
 }
 
+void Client::metadata_source_available(const InfoHash& info_hash, bool available) {
+    if (dht_) dht_->set_scrape_peer_available(info_hash, available);
+}
+
 void Client::find_peers_via_dht(const InfoHash& info_hash,
                                 std::function<void(const std::string&, std::uint16_t)> on_peer) {
     if (!dht_ || !dht_->is_running()) return;

@@ -271,7 +271,7 @@ bool DhtClient::find_peers(const InfoHash& info_hash, PeerDiscoveryCallback call
         // without this they pile up into many concurrent identical traversals hammering
         // the same nodes. If a search for this hash is already running, drop the
         // duplicate — the in-flight lookup keeps delivering peers to its subscriber.
-        if (impl_->node->lookup_active(info_hash, /*announce=*/false)) {
+        if (impl_->node->peer_lookup_active(info_hash)) {
             LOG_DEBUG("dht", "find_peers " << dht::short_hex(info_hash)
                              << " skipped — search already active");
             return;
@@ -313,6 +313,30 @@ bool DhtClient::announce_peer(const InfoHash& info_hash, uint16_t port, PeerDisc
             [callback, info_hash, safe](const std::vector<Address>& p) { safe(callback, p, info_hash); },
             [callback, info_hash, safe](const std::vector<Address>& all) { safe(callback, all, info_hash); },
             Impl::now());
+    });
+    return true;
+}
+
+bool DhtClient::prepare_scrape(const InfoHash& info_hash) {
+    const auto lock = impl_->lock_lifetime();
+    if (!impl_->running.load()) return false;
+    impl_->runner->post([this, info_hash] { impl_->node->prepare_scrape(info_hash, Impl::now()); });
+    return true;
+}
+
+void DhtClient::set_scrape_peer_available(const InfoHash& info_hash, bool available) {
+    const auto lock = impl_->lock_lifetime();
+    if (!impl_->running.load()) return;
+    impl_->runner->post([this, info_hash, available] {
+        impl_->node->set_scrape_peer_available(info_hash, available, Impl::now());
+    });
+}
+
+bool DhtClient::request_scrape(const InfoHash& info_hash, DhtScrapeCallback callback) {
+    const auto lock = impl_->lock_lifetime();
+    if (!impl_->running.load() || !callback) return false;
+    impl_->runner->post([this, info_hash, callback = std::move(callback)]() mutable {
+        impl_->node->request_scrape(info_hash, std::move(callback), Impl::now());
     });
     return true;
 }

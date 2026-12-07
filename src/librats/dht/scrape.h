@@ -15,6 +15,8 @@ struct DhtScrapeStats {
     std::size_t peer_endpoints = 0;  // unique endpoints returned by normal get_peers
     std::optional<double> seeders;
     std::optional<double> leechers;
+    bool requested = false;  // at least one scrape=1 datagram was sent
+    bool completed = false;  // traversal converged rather than being cancelled
 };
 using DhtScrapeCallback = std::function<void(const DhtScrapeStats&)>;
 

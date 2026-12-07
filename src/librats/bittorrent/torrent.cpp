@@ -623,6 +623,7 @@ void Torrent::remove_peer(PeerConnection* pc) {
     recent_up_.erase(pc);
     peer_ext_.erase(pc);
     pex_last_tick_.erase(pc);
+    refresh_metadata_source();
 }
 
 std::size_t Torrent::num_outstanding_requests() const noexcept {
@@ -650,13 +651,26 @@ void Torrent::send_extended_handshake(PeerConnection& pc) {
     pc.send_extended(0, ByteView(hs));
 }
 
+void Torrent::refresh_metadata_source() {
+    const bool available = running_ && !paused_ && !has_metadata_ && metadata_size_ > 0 &&
+        std::any_of(peer_ext_.begin(), peer_ext_.end(), [this](const auto& e) {
+            return e.second.ut_metadata_id != 0 && e.second.metadata_size == metadata_size_;
+        });
+    if (available == metadata_source_available_) return;
+    metadata_source_available_ = available;
+    host_.metadata_source_available(info_hash(), available);
+}
+
 void Torrent::handle_ext_handshake(PeerConnection& pc, ByteView payload) {
     auto pe = ext::decode_handshake(payload);
     if (!pe) return;
     peer_ext_[&pc] = *pe;
     if (!has_metadata_ && pe->metadata_size > 0) {
         ensure_metadata_buffer(pe->metadata_size);
+        refresh_metadata_source();
         request_metadata(pc);
+    } else {
+        refresh_metadata_source();
     }
 }
 
@@ -709,6 +723,11 @@ void Torrent::handle_ut_metadata(PeerConnection& pc, ByteView payload) {
         pc.send_extended(id, ByteView(ext::encode_metadata_reject(msg->piece)));
     } else if (msg->type == ext::MetadataType::Data) {
         on_metadata_piece(msg->piece, msg->total_size, ByteView(msg->block));
+    } else if (msg->type == ext::MetadataType::Reject && !has_metadata_) {
+        // A rejecting source is not a reason to suppress ordinary peer discovery.
+        const auto it = peer_ext_.find(&pc);
+        if (it != peer_ext_.end()) it->second.metadata_size = 0;
+        refresh_metadata_source();
     }
     // Reject: leave the piece unmarked so it can be re-requested from another peer.
 }
@@ -730,6 +749,7 @@ void Torrent::on_metadata_piece(std::uint32_t piece, std::uint32_t total_size, B
 void Torrent::try_complete_metadata() {
     if (info_.set_metadata(metadata_buf_)) {       // verifies SHA-1 == info-hash
         has_metadata_ = true;
+        refresh_metadata_source();
         LOG_INFO("bt.meta", short_hash(info_hash()) << " ✓ metadata resolved: \"" << info_.name()
                             << "\" " << info_.num_pieces() << " pieces, " << info_.total_size() << " bytes");
         if (on_metadata_) on_metadata_(info_);

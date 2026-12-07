@@ -249,6 +249,7 @@ void Node::find_peers(const InfoHash& info_hash, FindPeers::PeersCallback on_pee
     auto lookup = std::make_unique<FindPeers>(table_, rpc_, self_, info_hash,
                                               std::move(peers), std::move(done));
     lookup->set_scrape_callback(std::move(scrape));
+    if (scrape_prepared(info_hash, now)) lookup->enable_scrape();
     LOG_DEBUG("dht.find", "find_peers " << short_hex(info_hash) << " L" << lookup->id()
                           << " started (table=" << table_.size() << ")");
     start_lookup(std::move(lookup), now);
@@ -272,16 +273,166 @@ void Node::announce_peer(const InfoHash& info_hash, uint16_t port, bool implied_
     };
     auto lookup = std::make_unique<Announce>(table_, rpc_, self_, info_hash, port, implied_port,
                                              std::move(peers), std::move(done));
+    if (scrape_prepared(info_hash, now)) lookup->enable_scrape();
     LOG_DEBUG("dht.find", "announce " << short_hex(info_hash) << " L" << lookup->id() << " on port " << port
                           << (implied_port ? " (implied)" : "") << " started (table=" << table_.size() << ")");
     start_lookup(std::move(lookup), now);
 }
 
+namespace {
+bool usable_scrape(const DhtScrapeStats& stats) {
+    return stats.responses && (stats.seeders || stats.leechers);
+}
+}
+
+bool Node::scrape_prepared(const InfoHash& hash, TimePoint now) const {
+    const auto it = scrape_cache_.find(hash);
+    return it != scrape_cache_.end() && it->second.prepared && it->second.peer_available
+        && now - it->second.marked < kScrapeCacheAge;
+}
+
+void Node::prepare_scrape(const InfoHash& hash, TimePoint now) {
+    if (scrape_cache_.find(hash) == scrape_cache_.end() && scrape_cache_.size() >= kScrapeCacheLimit) {
+        const auto oldest = std::min_element(scrape_cache_.begin(), scrape_cache_.end(),
+            [](const auto& a, const auto& b) { return a.second.marked < b.second.marked; });
+        scrape_cache_.erase(oldest);
+    }
+    auto& entry = scrape_cache_[hash];
+    entry = ScrapeCacheEntry{};
+    entry.marked = now;
+    entry.prepared = true;
+    // A known IP is not proof of a working metadata source.
+    set_scrape_peer_available(hash, false, now);
+}
+
+void Node::set_scrape_peer_available(const InfoHash& hash, bool available, TimePoint now) {
+    const auto it = scrape_cache_.find(hash);
+    if (it == scrape_cache_.end() || !it->second.prepared || now - it->second.marked >= kScrapeCacheAge) return;
+    it->second.peer_available = available;
+    for (const auto& t : lookups_) {
+        if (!t->finished() && t->target() == hash) {
+            if (auto* fp = dynamic_cast<FindPeers*>(t.get()); fp && !fp->scrape_only())
+                fp->enable_scrape(available);
+        }
+    }
+}
+
+void Node::remember_scrape(const FindPeers& lookup, TimePoint now) {
+    const auto it = scrape_cache_.find(lookup.target());
+    if (it == scrape_cache_.end() || now - it->second.marked >= kScrapeCacheAge) return;
+    const auto stats = lookup.scrape_snapshot();
+    if (!usable_scrape(stats) && !(stats.requested && stats.completed)) return;
+    auto& entry = it->second;
+    // Prefer a complete estimate, then the larger sample. Do not mix or add
+    // estimates from separate traversals (their IP sets may overlap).
+    const auto quality = [](const DhtScrapeStats& s) {
+        return std::make_pair(int(bool(s.seeders)) + int(bool(s.leechers)), s.responses);
+    };
+    if (now - entry.sampled >= kScrapeCacheAge || quality(stats) >= quality(entry.stats)) {
+        entry.stats = stats;
+        entry.sampled = now;
+    }
+}
+
+void Node::start_scrape_lookup(const InfoHash& hash, std::vector<DhtScrapeCallback> callbacks, TimePoint now) {
+    auto lookup = std::make_unique<FindPeers>(table_, rpc_, self_, hash,
+        FindPeers::PeersCallback{}, FindPeers::DoneCallback{});
+    lookup->detach_peer_callbacks();
+    for (auto& cb : callbacks) lookup->subscribe_scrape(std::move(cb), now);
+    start_lookup(std::move(lookup), now);
+}
+
+void Node::request_scrape(const InfoHash& hash, DhtScrapeCallback cb, TimePoint now, bool allow_unsent_retry) {
+    if (!cb) return;
+    // Reap may not have run yet. Recover a finished lookup's sample first.
+    FindPeers* active = nullptr;
+    for (const auto& t : lookups_) {
+        if (t->target() != hash) continue;
+        auto* fp = dynamic_cast<FindPeers*>(t.get());
+        if (!fp) continue;
+        if (t->finished()) remember_scrape(*fp, now);
+        else if (!active || (fp->scrape_only() && !active->scrape_only())
+                 || (active->is_announce() && !fp->is_announce())) active = fp;
+    }
+    const auto it = scrape_cache_.find(hash);
+    if (it != scrape_cache_.end() &&
+        ((usable_scrape(it->second.stats) && now - it->second.sampled < kScrapeCacheAge) ||
+         (it->second.stats.requested && it->second.stats.completed &&
+          now - it->second.sampled < std::chrono::seconds(60)))) {
+        auto stats = it->second.stats;
+        // Consume once: a later explicit refresh should measure the swarm again.
+        // The metadata producer may still send readiness updates; retain its mark.
+        it->second.stats = DhtScrapeStats{};
+        it->second.sampled = TimePoint{};
+        try { cb(stats); } catch (...) {}
+        return;
+    }
+    if (active) {
+        // A subscriber must not change a normal peer lookup into a scrape-only
+        // lookup. If it never sent scrape=1, use one fallback after completion.
+        active->subscribe_scrape([this, hash, cb = std::move(cb), allow_unsent_retry](const DhtScrapeStats& result) mutable {
+            if (allow_unsent_retry && result.completed && !result.requested && !usable_scrape(result)) {
+                deferred_scrapes_.emplace_back(hash, std::move(cb));
+                return;
+            }
+            if (cb) cb(result);
+        }, now);
+        return;
+    }
+    std::vector<DhtScrapeCallback> callbacks;
+    callbacks.push_back(std::move(cb));
+    start_scrape_lookup(hash, std::move(callbacks), now);
+}
+
 void Node::cancel_lookup(const InfoHash& info_hash) {
-    // Erasing a Traversal cancels its in-flight RPCs in its destructor.
+    std::vector<DhtScrapeCallback> retry;
+    // A temporary magnet is removed before the Qt indexing callback necessarily
+    // runs. Retain a small, short-lived tail only when scrape packets were sent
+    // but no sample arrived. Never retain an announce (it writes to the DHT).
+    std::size_t tails = 0;
+    for (const auto& t : lookups_)
+        if (auto* fp = dynamic_cast<FindPeers*>(t.get()); fp && fp->passive_tail() && !t->finished()) ++tails;
+    const auto entry = scrape_cache_.find(info_hash);
+    const bool prepared = entry != scrape_cache_.end() && entry->second.prepared;
+    if (entry != scrape_cache_.end()) {
+        entry->second.prepared = false;
+        entry->second.peer_available = false;
+    }
     lookups_.erase(std::remove_if(lookups_.begin(), lookups_.end(),
-                       [&](const std::unique_ptr<Traversal>& t) { return t->target() == info_hash; }),
-                   lookups_.end());
+        [&](const std::unique_ptr<Traversal>& t) {
+            if (t->target() != info_hash) return false;
+            auto* fp = dynamic_cast<FindPeers*>(t.get());
+            if (!fp) return true;
+            remember_scrape(*fp, now_);
+            if (t->finished()) return true;
+            if (fp->scrape_only()) return false; // already independent of the magnet
+            const auto stats = fp->scrape_snapshot();
+            if (fp->has_scrape_waiters()) {
+                if (!t->is_announce()) {
+                    fp->detach_peer_callbacks();
+                    return false;
+                }
+                for (auto& cb : fp->take_scrape_waiters()) {
+                    if (usable_scrape(stats)) { try { cb(stats); } catch (...) {} }
+                    else retry.push_back(std::move(cb));
+                }
+            } else if (prepared && !t->is_announce() && stats.requested && !usable_scrape(stats)
+                       && tails < kMaxPassiveTails) {
+                fp->retain_passive_tail(now_);
+                ++tails;
+                return false;
+            }
+            return true;
+        }), lookups_.end());
+    for (auto& cb : retry) request_scrape(info_hash, std::move(cb), now_);
+}
+
+bool Node::peer_lookup_active(const InfoHash& hash) const {
+    for (const auto& t : lookups_) {
+        if (t->finished() || t->target() != hash || t->is_announce()) continue;
+        if (auto* fp = dynamic_cast<FindPeers*>(t.get()); fp && !fp->scrape_only()) return true;
+    }
+    return false;
 }
 
 bool Node::lookup_active(const InfoHash& info_hash, bool announce) const {
@@ -301,6 +452,20 @@ void Node::tick(TimePoint now) {
     now_ = now;
     rpc_.tick(now);          // fire query timeouts (drives lookups + ping-before-replace)
     reap_finished();
+    auto deferred = std::move(deferred_scrapes_);
+    deferred_scrapes_.clear();
+    for (auto& pending : deferred)
+        request_scrape(pending.first, std::move(pending.second), now, false);
+    // Keep the original BT searches alive; expire only their extra statistics
+    // subscribers. Remove read-only statistics searches when their slot expires.
+    lookups_.erase(std::remove_if(lookups_.begin(), lookups_.end(),
+        [&](const std::unique_ptr<Traversal>& t) {
+            auto* fp = dynamic_cast<FindPeers*>(t.get());
+            if (!fp || !fp->expire_scrape_waiters(now)) return false;
+            if (!fp->scrape_only()) return false;
+            remember_scrape(*fp, now);
+            return true;
+        }), lookups_.end());
     peers_.expire(now);      // drop announced peers older than the TTL
 
     // Refresh one stale contact per interval (confirms hearsay, prunes dead nodes).
@@ -330,8 +495,11 @@ void Node::tick(TimePoint now) {
 
 void Node::reap_finished() {
     lookups_.erase(std::remove_if(lookups_.begin(), lookups_.end(),
-                       [](const std::unique_ptr<Traversal>& t) { return t->finished(); }),
-                   lookups_.end());
+        [&](const std::unique_ptr<Traversal>& t) {
+            if (!t->finished()) return false;
+            if (const auto* fp = dynamic_cast<const FindPeers*>(t.get())) remember_scrape(*fp, now_);
+            return true;
+        }), lookups_.end());
 }
 
 void Node::maybe_update_external_ip(const IpAddress& reported_ip, const Address& from) {

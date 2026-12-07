@@ -68,6 +68,11 @@ public:
     bool find_peers(const InfoHash& info_hash, PeerDiscoveryCallback callback);
     // Opt-in BEP 33 on the same lookup. Stats callback runs on the DHT loop.
     bool find_peers(const InfoHash& info_hash, PeerDiscoveryCallback callback, DhtScrapeCallback scrape);
+    // Opt in only metadata lookups for this hash; no extra traffic until a lookup runs.
+    bool prepare_scrape(const InfoHash& info_hash);
+    void set_scrape_peer_available(const InfoHash& info_hash, bool available);
+    // Reuse a passive result or an active lookup before sending a separate search.
+    bool request_scrape(const InfoHash& info_hash, DhtScrapeCallback callback);
     bool announce_peer(const InfoHash& info_hash, uint16_t port = 0, PeerDiscoveryCallback callback = nullptr);
     void cancel_search(const InfoHash& info_hash);
 

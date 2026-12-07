@@ -187,6 +187,7 @@ public:
     // ---- TorrentHost ----
     void          connect_peer(Torrent& torrent, const PeerList::Endpoint& peer) override;
     const PeerId& peer_id() const override { return peer_id_; }
+    void          metadata_source_available(const InfoHash& info_hash, bool available) override;
     void          find_peers_via_dht(const InfoHash& info_hash,
                                      std::function<void(const std::string& ip, std::uint16_t port)> on_peer) override;
     void          announce_to_dht(const InfoHash& info_hash, std::uint16_t port,

@@ -59,6 +59,7 @@ public:
     virtual void          connect_peer(Torrent& torrent, const PeerList::Endpoint& peer) = 0;
     virtual const PeerId& peer_id() const = 0;
     virtual std::uint16_t listen_port() const = 0;
+    virtual void metadata_source_available(const InfoHash&, bool) {}
     /// Discover peers for @p info_hash via the DHT (if the host has one); each
     /// found peer is delivered to @p on_peer on the reactor thread. Default no-op.
     virtual void find_peers_via_dht(const InfoHash& /*info_hash*/,
@@ -205,6 +206,8 @@ private:
     void on_piece_hashed(std::uint32_t piece, bool ok, std::array<std::uint8_t, 20> hash);
     bool alive(PeerConnection* pc) const;
     void remove_peer(PeerConnection* pc);
+    void refresh_metadata_source();
+    bool metadata_source_available_ = false;
 
     static constexpr int         kPipelineDepth = 16;
     static constexpr std::size_t kMaxPeers      = 50;

@@ -65,7 +65,14 @@ public:
                     FindPeers::DoneCallback on_done, TimePoint now, DhtScrapeCallback scrape = {});
     void announce_peer(const InfoHash& info_hash, uint16_t port, bool implied_port,
                        FindPeers::PeersCallback on_peers, FindPeers::DoneCallback on_done, TimePoint now);
+    // Mark a metadata hash for passive BEP 33 collection; this sends no packets.
+    void prepare_scrape(const InfoHash& info_hash, TimePoint now);
+    void set_scrape_peer_available(const InfoHash& hash, bool available, TimePoint now);
+    // Reuse a cached result or join an active lookup, otherwise start one lookup.
+    void request_scrape(const InfoHash& info_hash, DhtScrapeCallback cb, TimePoint now, bool allow_unsent_retry = true);
     void cancel_lookup(const InfoHash& info_hash);                       // drop active lookups for it
+    // Stats-only lookups must not suppress a later real peer discovery lookup.
+    bool peer_lookup_active(const InfoHash& hash) const;
     bool lookup_active(const InfoHash& info_hash, bool announce) const;  // is one running?
     std::size_t lookup_count(bool announce) const;                       // how many running
 
@@ -117,6 +124,21 @@ private:
     TokenManager tokens_;
     DosBlocker   dos_;
     std::vector<std::unique_ptr<Traversal>> lookups_;
+    struct ScrapeCacheEntry {
+        TimePoint marked;
+        TimePoint sampled;
+        DhtScrapeStats stats;
+        bool prepared = false;
+        bool peer_available = false;
+    };
+    static constexpr std::size_t kScrapeCacheLimit = 1024;
+    static constexpr std::size_t kMaxPassiveTails = 5;
+    static constexpr std::chrono::minutes kScrapeCacheAge{5};
+    std::map<InfoHash, ScrapeCacheEntry> scrape_cache_;
+    std::vector<std::pair<InfoHash, DhtScrapeCallback>> deferred_scrapes_;
+    bool scrape_prepared(const InfoHash& hash, TimePoint now) const;
+    void remember_scrape(const FindPeers& lookup, TimePoint now);
+    void start_scrape_lookup(const InfoHash& hash, std::vector<DhtScrapeCallback> callbacks, TimePoint now);
     std::vector<Address> bootstrap_nodes_;  // resolved seeds, reused by an internal reseed
 
     // BEP 42: learn our external address from the "ip" nodes echo back, but require a
