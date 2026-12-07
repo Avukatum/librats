@@ -545,3 +545,88 @@ TEST(DhtNode, Bep33SubscriberDoesNotChangeNormalPeerSearch) {
     ASSERT_NE(q, nullptr);
     EXPECT_FALSE(q->scrape);
 }
+
+namespace {
+// Each synthetic vote is a response to an actual outstanding query. Isolate
+// the bootstrap seed from previously learned contacts so it is always queried.
+void external_ip_vote(Node& node, RecordingTransport& tp, int voter, const char* reported, int seconds,
+                      uint16_t port = 6881) {
+    node.routing_table() = RoutingTable(node.self());
+    const Address ep("11." + std::to_string(voter) + ".1.1", port);
+    tp.clear();
+    node.bootstrap({ep}, at(seconds));
+    auto q = to_ep(tp, ep);
+    ASSERT_NE(q, nullptr);
+    auto reply = KrpcProtocol::create_get_peers_response(q->transaction_id, nid(static_cast<uint8_t>(voter)), {}, "tok");
+    reply.external_ip = *librats::IpAddress::parse(reported);
+    reply.external_port = 6881;
+    node.on_datagram(enc(reply), ep, at(seconds));
+    node.tick(at(seconds));
+}
+} // namespace
+
+TEST(DhtNode, Bep42IgnoresUnmatchedAndWrongEndpointVotes) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    const Address seed("11.1.1.1", 6881);
+    node.bootstrap({seed}, at(1));
+    auto q = to_ep(tp, seed);
+    ASSERT_NE(q, nullptr);
+    auto reply = KrpcProtocol::create_get_peers_response(q->transaction_id, nid(1), {}, "tok");
+    reply.external_ip = *librats::IpAddress::parse("8.8.8.8");
+    reply.external_port = 6881;
+    for (int i = 2; i < 22; ++i)
+        node.on_datagram(enc(reply), Address("11." + std::to_string(i) + ".1.1", 6881), at(1));
+    EXPECT_TRUE(node.external_address().is_unspecified());
+    node.on_datagram(enc(reply), seed, at(1));
+    for (int i = 2; i < 12; ++i)
+        node.on_datagram(enc(reply), Address("11." + std::to_string(i) + ".1.1", 6881), at(2));
+    EXPECT_TRUE(node.external_address().is_unspecified());
+}
+
+TEST(DhtNode, Bep42RequiresDistinctVotersAndTenVotes) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    for (int i = 0; i < 12; ++i)
+        external_ip_vote(node, tp, 1, "8.8.8.8", 1 + i, static_cast<uint16_t>(6881 + i));
+    EXPECT_TRUE(node.external_address().is_unspecified());
+    for (int i = 2; i <= 9; ++i)
+        external_ip_vote(node, tp, i, "8.8.8.8", 20 + i);
+    EXPECT_TRUE(node.external_address().is_unspecified());
+    external_ip_vote(node, tp, 10, "8.8.8.8", 30);
+    EXPECT_EQ(node.external_address().to_string(), "8.8.8.8");
+}
+
+TEST(DhtNode, Bep42CountsCurrentAddressAndExpiresOldVotes) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    node.set_external_ip(*librats::IpAddress::parse("8.8.8.8"));
+    const auto original = node.self();
+    for (int i = 1; i <= 20; ++i)
+        external_ip_vote(node, tp, i, "8.8.8.8", 310 + i);
+    for (int i = 21; i <= 30; ++i)
+        external_ip_vote(node, tp, i, "9.9.9.9", 310 + i);
+    EXPECT_EQ(node.external_address().to_string(), "8.8.8.8");
+    EXPECT_EQ(node.self(), original);
+    for (int i = 31; i <= 39; ++i)
+        external_ip_vote(node, tp, i, "9.9.9.9", 620 + i);
+    EXPECT_EQ(node.external_address().to_string(), "8.8.8.8");
+    external_ip_vote(node, tp, 40, "9.9.9.9", 660);
+    EXPECT_EQ(node.external_address().to_string(), "9.9.9.9");
+}
+
+TEST(DhtNode, Bep42CooldownPreventsImmediateFlip) {
+    RecordingTransport tp;
+    Node node(tp, nid(0), false);
+    for (int i = 1; i <= 10; ++i)
+        external_ip_vote(node, tp, i, "8.8.8.8", i);
+    EXPECT_EQ(node.external_address().to_string(), "8.8.8.8");
+    const auto original = node.self();
+    for (int i = 11; i <= 20; ++i)
+        external_ip_vote(node, tp, i, "9.9.9.9", i);
+    EXPECT_EQ(node.external_address().to_string(), "8.8.8.8");
+    EXPECT_EQ(node.self(), original);
+    for (int i = 21; i <= 30; ++i)
+        external_ip_vote(node, tp, i, "9.9.9.9", 320 + i);
+    EXPECT_EQ(node.external_address().to_string(), "9.9.9.9");
+}

@@ -32,6 +32,7 @@
 #include <functional>
 #include <map>
 #include <memory>
+#include <optional>
 #include <random>
 #include <set>
 #include <string>
@@ -143,10 +144,15 @@ private:
 
     // BEP 42: learn our external address from the "ip" nodes echo back, but require a
     // consensus of distinct responders before trusting it (one node can't poison us).
-    static constexpr int kExternalIpVoteThreshold = 5;
+    static constexpr int kExternalIpVoteThreshold = 10;
+    static constexpr std::size_t kExternalIpMaxVoters = 1024;
+    static constexpr std::chrono::minutes kExternalIpVoteWindow{5};
+    static constexpr std::chrono::minutes kExternalIpChangeCooldown{5};
     IpAddress               external_address_;
     std::map<IpAddress, int> ip_votes_;
     std::set<IpAddress>      ip_voters_;
+    std::optional<TimePoint> ip_vote_window_start_;
+    std::optional<TimePoint> last_external_ip_change_;
 
     // maintenance cadence
     static constexpr std::chrono::seconds kRefreshInterval{6};

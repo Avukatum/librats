@@ -171,10 +171,10 @@ void Node::handle_query(const KrpcMessage& msg, const Address& from, TimePoint n
 }
 
 void Node::handle_response(const KrpcMessage& msg, const Address& from, TimePoint now) {
-    if (!msg.external_ip.is_unspecified()) maybe_update_external_ip(msg.external_ip, from);
-    // The matching observer (a lookup or a ping) feeds the routing table and drives
-    // its lookup; anti-spoofing and timeouts live in the RpcManager.
-    rpc_.handle_response(msg, from, now);
+    // Only a reply matched to an outstanding transaction and its endpoint may
+    // influence our external address. Unsolicited replies must not cast votes.
+    if (rpc_.handle_response(msg, from, now) && !msg.external_ip.is_unspecified())
+        maybe_update_external_ip(msg.external_ip, from);
 }
 
 void Node::send_message(const KrpcMessage& msg, const Address& to) {
@@ -505,17 +505,28 @@ void Node::reap_finished() {
 void Node::maybe_update_external_ip(const IpAddress& reported_ip, const Address& from) {
     if (!is_public_address(reported_ip)) return;         // IpAddress overload — no re-parse
     if (reported_ip.is_v6() != ipv6_) return;            // wrong family
-    if (reported_ip == external_address_) return;
+    if (!is_public_address(from.ip) || from.ip.is_v6() != ipv6_) return;
 
-    if (!ip_voters_.insert(from.ip).second) return;  // one vote per distinct responder
-    const int votes = ++ip_votes_[reported_ip];
-    LOG_DEBUG("dht", "external IP vote: " << reported_ip.to_string() << " (" << votes << "/"
-                     << kExternalIpVoteThreshold << ", from " << from.ip.to_string() << ")");
-    if (votes >= kExternalIpVoteThreshold) {
+    // A bounded five-minute ballot; count confirmations of the current IP too.
+    // A small dissenting group must not accumulate votes indefinitely.
+    if (!ip_vote_window_start_ || now_ - *ip_vote_window_start_ >= kExternalIpVoteWindow) {
         ip_votes_.clear();
         ip_voters_.clear();
-        set_external_ip(reported_ip);
+        ip_vote_window_start_ = now_;
     }
+    if (ip_voters_.size() < kExternalIpMaxVoters && ip_voters_.insert(from.ip).second) {
+        const int votes = ++ip_votes_[reported_ip];
+        LOG_DEBUG("dht", "external IP vote: " << reported_ip.to_string() << " (" << votes << "/"
+                         << ip_voters_.size() << ", from " << from.ip.to_string() << ")");
+    }
+    if (reported_ip == external_address_) return;
+    if (last_external_ip_change_ && now_ - *last_external_ip_change_ < kExternalIpChangeCooldown) return;
+    const auto candidate = ip_votes_.find(reported_ip);
+    if (candidate == ip_votes_.end()) return;
+    const auto votes = static_cast<std::size_t>(candidate->second);
+    // At least ten distinct voters, and at least 75% of all votes in the window.
+    if (votes >= kExternalIpVoteThreshold && votes * 4 >= ip_voters_.size() * 3)
+        set_external_ip(reported_ip);
 }
 
 void Node::set_external_ip(const IpAddress& ip) {
@@ -523,6 +534,12 @@ void Node::set_external_ip(const IpAddress& ip) {
     if (ip.is_v6() != ipv6_) return;  // separate networks per family
     const bool changed = (ip != external_address_);
     external_address_ = ip;
+    if (changed) {
+        last_external_ip_change_ = now_;
+        ip_votes_.clear();
+        ip_voters_.clear();
+        ip_vote_window_start_.reset();
+    }
 
     if (verify_node_id_for_ip(self_, ip)) {  // our id already matches this address
         if (changed) LOG_INFO("dht", "external address is " << ip.to_string() << " (node id already BEP 42-compliant)");
