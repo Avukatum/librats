@@ -497,9 +497,9 @@ bool DhtClient::is_spider_ignoring() const {
     const auto lock = impl_->lock_lifetime();
     return impl_->running.load() && impl_->node->is_spider_ignoring();
 }
-void DhtClient::spider_walk() {
+void DhtClient::spider_walk(bool sample) {
     const auto lock = impl_->lock_lifetime();
-    if (impl_->running.load()) impl_->runner->post([this] { impl_->node->spider_walk(Impl::now()); });
+    if (impl_->running.load()) impl_->runner->post([this, sample] { impl_->node->spider_walk(Impl::now(), sample); });
 }
 size_t DhtClient::get_spider_pool_size() const {
     const auto lock = impl_->lock_lifetime();

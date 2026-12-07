@@ -164,6 +164,7 @@ BencodeValue KrpcProtocol::encode_query(const KrpcMessage& message) {
             // No additional arguments for ping
             break;
         case KrpcQueryType::FindNode:
+        case KrpcQueryType::SampleInfohashes:
             args["target"] = BencodeValue(node_id_to_string(message.target_id));
             break;
         case KrpcQueryType::GetPeers:
@@ -338,6 +339,7 @@ std::unique_ptr<KrpcMessage> KrpcProtocol::decode_query(const BencodeValue& data
             // No additional arguments
             break;
         case KrpcQueryType::FindNode:
+        case KrpcQueryType::SampleInfohashes:
             if (args.has_key("target")) {
                 message->target_id = string_to_node_id(args["target"].as_string());
             }
@@ -404,6 +406,23 @@ std::unique_ptr<KrpcMessage> KrpcProtocol::decode_response(const BencodeValue& d
         const auto* v = response.find(entry.first);
         if (v && v->is_string() && v->as_string().size() == 256)
             *entry.second = v->as_string();
+    }
+
+    // BEP 51: require all mandatory sampling fields; a zero-length sample is valid.
+    const auto* samples = response.find("samples");
+    const auto* interval = response.find("interval");
+    const auto* num = response.find("num");
+    if (samples && samples->is_string() && interval && interval->is_integer() && num && num->is_integer()) {
+        const auto& raw = samples->as_string();
+        const auto seconds = interval->as_integer();
+        if (raw.size() % 20 == 0 && seconds >= 0 && seconds <= 21600 &&
+            num->as_integer() >= 0 && static_cast<uint64_t>(num->as_integer()) >= raw.size() / 20) {
+            message->sample_interval = static_cast<int>(seconds);
+            message->sample_num = num->as_integer();
+            // Bound work even for oversized datagrams. Each hash is 20 binary bytes.
+            for (size_t i = 0; i < raw.size() / 20 && i < 128; ++i)
+                message->samples.push_back(string_to_node_id(raw.substr(i * 20, 20)));
+        }
     }
 
     // Parse peers if present
@@ -589,6 +608,7 @@ KrpcQueryType KrpcProtocol::string_to_query_type(const std::string& str) {
     if (str == "find_node") return KrpcQueryType::FindNode;
     if (str == "get_peers") return KrpcQueryType::GetPeers;
     if (str == "announce_peer") return KrpcQueryType::AnnouncePeer;
+    if (str == "sample_infohashes") return KrpcQueryType::SampleInfohashes;
     return KrpcQueryType::Ping; // Default
 }
 
@@ -598,6 +618,7 @@ std::string KrpcProtocol::query_type_to_string(KrpcQueryType type) {
         case KrpcQueryType::FindNode: return "find_node";
         case KrpcQueryType::GetPeers: return "get_peers";
         case KrpcQueryType::AnnouncePeer: return "announce_peer";
+        case KrpcQueryType::SampleInfohashes: return "sample_infohashes";
         default: return "ping";
     }
 }

@@ -107,7 +107,7 @@ public:
     void set_spider_announce_callback(SpiderAnnounceCallback callback);
     void set_spider_ignore(bool ignore);
     bool is_spider_ignoring() const;
-    void spider_walk();
+    void spider_walk(bool sample = false);
     size_t get_spider_pool_size() const;
     size_t get_spider_visited_count() const;
     void clear_spider_state();

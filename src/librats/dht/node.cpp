@@ -145,6 +145,12 @@ void Node::handle_query(const KrpcMessage& msg, const Address& from, TimePoint n
             send_message(reply, from);
             break;
         }
+        case KrpcQueryType::SampleInfohashes: {
+            // BEP 51 client only; do not advertise sampling server support.
+            send_message(KrpcProtocol::create_error(msg.transaction_id, KrpcErrorCode::MethodUnknown,
+                                                     "Method unknown"), from);
+            break;
+        }
         case KrpcQueryType::AnnouncePeer: {
 #ifdef RATS_SEARCH_FEATURES
             const bool skip_token = spider;  // crawl collects every announce it can
@@ -621,7 +627,7 @@ void Node::clear_spider_state() {
     spider_contacted_ips_.clear();
 }
 
-void Node::spider_walk(TimePoint now) {
+void Node::spider_walk(TimePoint now, bool sample) {
     static thread_local std::mt19937 gen(std::random_device{}());
 
     if (spider_visited_.size() >= kMaxSpiderVisited) spider_visited_.clear();
@@ -661,6 +667,37 @@ void Node::spider_walk(TimePoint now) {
     auto obs = std::make_shared<CallbackObserver>(target.id, target.endpoint,
                    [this](const KrpcMessage& m, const Address& ep) { spider_absorb(m, ep); });
     rpc_.invoke(q, target.endpoint, obs, now);
+
+    // Keep the announce-based walk unchanged. Sample opportunistically with
+    // our real DHT ID, at most one extra query per five seconds globally.
+    if (!sample || !spider_mode_.load() || !target.endpoint.is_valid() ||
+        (last_sample_request_ && now - *last_sample_request_ < std::chrono::seconds(5))) return;
+    auto due = sample_not_before_.find(target.endpoint.ip);
+    if (due != sample_not_before_.end() && now < due->second) return;
+    if (sample_not_before_.size() >= 4096) {
+        for (auto it = sample_not_before_.begin(); it != sample_not_before_.end();) {
+            if (it->second <= now) it = sample_not_before_.erase(it);
+            else ++it;
+        }
+        if (sample_not_before_.size() >= 4096) return;
+    }
+    last_sample_request_ = now;
+    // Also back off on timeout/unsupported nodes, without holding an observer alive.
+    sample_not_before_[target.endpoint.ip] = now + std::chrono::minutes(10);
+    auto sq = KrpcProtocol::create_find_node_query("", self_, random_target);
+    sq.query_type = KrpcQueryType::SampleInfohashes;
+    sq.want = want();
+    auto sample_obs = std::make_shared<CallbackObserver>(target.id, target.endpoint,
+        [this](const KrpcMessage& m, const Address& ep) {
+            if (!spider_mode_.load()) return;
+            spider_absorb(m, ep);
+            if (m.sample_interval < 0) return; // legacy find_node-like reply
+            sample_not_before_[ep.ip] = now_ + std::chrono::seconds((std::max)(300, m.sample_interval));
+            LOG_DEBUG("dht", "BEP51: received " << m.samples.size() << " samples (node has " << m.sample_num << ")");
+            if (spider_announce_) for (const auto& hash : m.samples)
+                spider_announce_(hash, Address{});
+        });
+    rpc_.invoke(sq, target.endpoint, sample_obs, now);
 }
 
 #endif  // RATS_SEARCH_FEATURES

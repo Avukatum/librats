@@ -29,7 +29,8 @@ enum class KrpcQueryType {
     Ping,
     FindNode,
     GetPeers,
-    AnnouncePeer
+    AnnouncePeer,
+    SampleInfohashes
 };
 
 /**
@@ -82,6 +83,10 @@ struct KrpcMessage {
     std::vector<Address> peers;
     std::string BFsd; // empty if missing/invalid; otherwise 256 raw bytes
     std::string BFpe;
+    // BEP 51: -1 denotes an absent/malformed sample response (empty samples are valid).
+    int sample_interval = -1;
+    int64_t sample_num = 0;
+    std::vector<InfoHash> samples;
 
     // BEP 42: top-level "ip" field (compact ip+port).
     // On responses we SEND: the requester's external address, so they can learn how the

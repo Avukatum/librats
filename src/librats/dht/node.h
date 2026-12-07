@@ -45,7 +45,8 @@ struct KrpcMessage;
 namespace dht {
 
 #ifdef RATS_SEARCH_FEATURES
-// Invoked when another peer announces it has a torrent (spider mode collects these).
+// Spider discovery: an announced peer has a valid Address; a BEP 51 sample
+// has an empty Address and requires a normal get_peers lookup.
 using SpiderAnnounceCallback = std::function<void(const InfoHash&, const Address&)>;
 #endif
 
@@ -87,7 +88,7 @@ public:
     void set_spider_ignore(bool ignore) noexcept { spider_ignore_.store(ignore); }
     bool is_spider_ignoring() const noexcept { return spider_ignore_.load(); }
     void set_spider_announce_callback(SpiderAnnounceCallback cb) { spider_announce_ = std::move(cb); }
-    void spider_walk(TimePoint now);
+    void spider_walk(TimePoint now, bool sample = false);
     void clear_spider_state();
     std::size_t spider_pool_size() const noexcept { return spider_pool_.size(); }
     std::size_t spider_visited_count() const noexcept { return spider_visited_.size(); }
@@ -182,6 +183,8 @@ private:
     std::unordered_set<NodeId, NodeIdHash> spider_visited_;
     std::unordered_set<IpAddress>          spider_contacted_ips_;
     TimePoint              last_spider_bootstrap_{};
+    std::optional<TimePoint> last_sample_request_;
+    std::map<IpAddress, TimePoint> sample_not_before_; // bounded per-IP backoff
     static constexpr std::size_t kMaxSpiderNodes = 2000;
     static constexpr std::size_t kMaxSpiderVisited = 10000;
     static constexpr std::size_t kMaxSpiderContactedIps = 10000;

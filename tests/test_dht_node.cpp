@@ -630,3 +630,69 @@ TEST(DhtNode, Bep42CooldownPreventsImmediateFlip) {
         external_ip_vote(node, tp, i, "9.9.9.9", 320 + i);
     EXPECT_EQ(node.external_address().to_string(), "9.9.9.9");
 }
+
+// BEP 51 client: validate binary samples and the required interval/num fields.
+TEST(DhtNode, Bep51SampleCodec) {
+    auto q = KrpcProtocol::create_find_node_query("aa", nid(1), nid(2));
+    q.query_type = KrpcQueryType::SampleInfohashes;
+    auto decoded = dec(enc(q));
+    ASSERT_NE(decoded, nullptr);
+    EXPECT_EQ(decoded->query_type, KrpcQueryType::SampleInfohashes);
+    EXPECT_EQ(decoded->target_id, nid(2));
+    auto root = librats::bencode::decode(enc(KrpcProtocol::create_ping_response("aa", nid(3))));
+    root["r"]["interval"] = librats::BencodeValue(int64_t{600});
+    root["r"]["num"] = librats::BencodeValue(int64_t{2});
+    root["r"]["samples"] = librats::BencodeValue(std::string(20, 'a') + std::string(20, 'b'));
+    decoded = dec(root.encode());
+    ASSERT_NE(decoded, nullptr);
+    EXPECT_EQ(decoded->sample_interval, 600);
+    ASSERT_EQ(decoded->samples.size(), 2u);
+    EXPECT_EQ(decoded->samples[0], nid('a'));
+    EXPECT_EQ(decoded->samples[1], nid('b'));
+    root["r"]["samples"] = librats::BencodeValue(std::string(21, 'a'));
+    decoded = dec(root.encode());
+    ASSERT_NE(decoded, nullptr);
+    EXPECT_EQ(decoded->sample_interval, -1);
+    EXPECT_TRUE(decoded->samples.empty());
+    root["r"]["samples"] = librats::BencodeValue(std::string());
+    decoded = dec(root.encode());
+    ASSERT_NE(decoded, nullptr);
+    EXPECT_EQ(decoded->sample_interval, 600);
+    EXPECT_TRUE(decoded->samples.empty());
+}
+
+#ifdef RATS_SEARCH_FEATURES
+TEST(DhtNode, Bep51SpiderSamplingRespectsIntervalAndKeepsWalk) {
+    RecordingTransport tp;
+    Node node(tp, nid(1), false);
+    const Address seed("8.8.8.8", 6881);
+    node.routing_table().node_seen(nid(2), seed, 10);
+    node.set_spider_mode(true);
+    std::vector<InfoHash> hashes;
+    node.set_spider_announce_callback([&](const InfoHash& hash, const Address& peer) {
+        EXPECT_FALSE(peer.is_valid());
+        hashes.push_back(hash);
+    });
+    node.spider_walk(at(0), false);
+    ASSERT_EQ(tp.sent.size(), 1u);
+    EXPECT_EQ(last(tp)->query_type, KrpcQueryType::FindNode);
+    tp.clear();
+    node.spider_walk(at(1), true);
+    ASSERT_EQ(tp.sent.size(), 2u);
+    auto q = last(tp);
+    ASSERT_NE(q, nullptr);
+    EXPECT_EQ(q->query_type, KrpcQueryType::SampleInfohashes);
+    EXPECT_EQ(q->sender_id, node.self());
+    auto root = librats::bencode::decode(enc(KrpcProtocol::create_ping_response(q->transaction_id, nid(2))));
+    root["r"]["interval"] = librats::BencodeValue(int64_t{900});
+    root["r"]["num"] = librats::BencodeValue(int64_t{1});
+    root["r"]["samples"] = librats::BencodeValue(std::string(20, 'a'));
+    node.on_datagram(root.encode(), seed, at(2));
+    ASSERT_EQ(hashes.size(), 1u);
+    EXPECT_EQ(hashes.front(), nid('a'));
+    tp.clear();
+    node.spider_walk(at(302), true);
+    ASSERT_EQ(tp.sent.size(), 1u);
+    EXPECT_EQ(last(tp)->query_type, KrpcQueryType::FindNode);
+}
+#endif

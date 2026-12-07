@@ -98,8 +98,8 @@ bool Bittorrent::is_spider_ignoring() const {
     return d && d->is_spider_ignoring();
 }
 
-void Bittorrent::spider_walk() {
-    if (auto* d = active_dht()) d->spider_walk();
+void Bittorrent::spider_walk(bool sample) {
+    if (auto* d = active_dht()) d->spider_walk(sample);
 }
 
 size_t Bittorrent::spider_pool_size() const {
