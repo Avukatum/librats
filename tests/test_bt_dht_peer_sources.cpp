@@ -1,6 +1,9 @@
 #include <gtest/gtest.h>
 
 #include "librats/bittorrent/torrent.h"
+#include "librats/bittorrent/extensions.h"
+#include "librats/bittorrent/peer_link.h"
+#include <memory>
 #include "librats/bittorrent/torrent_info.h"
 #include "librats/bittorrent/reactor.h"
 #include "librats/bittorrent/types.h"
@@ -120,5 +123,59 @@ TEST(BtDhtPeerSources, FindPeersDeliversItsPeers) {
     host.find_sink("203.0.113.8", 6881);
     EXPECT_EQ(host.dialed.size(), after_first) << "a duplicate address was re-dialed";
 
+    t.stop();
+}
+
+
+namespace {
+// A deterministic write failure: no real socket or timing-dependent remote close.
+class PexTestLink final : public PeerLink {
+public:
+    explicit PexTestLink(bool fail) : fail_(fail) {}
+    PeerTransport transport() const noexcept override { return PeerTransport::Tcp; }
+    void start(Observer*) override {}
+    IoResult read(ByteSpan) override { return {0, Status::WouldBlock}; }
+    IoResult write(const ByteView* slices, std::size_t count) override {
+        ++writes;
+        if (fail_) return {0, Status::Error};
+        std::size_t n = 0;
+        for (std::size_t i = 0; i < count; ++i) n += slices[i].size();
+        return {n, Status::Ok};
+    }
+    void want_write(bool) override {}
+    void close() override {}
+    int writes = 0;
+private:
+    bool fail_;
+};
+} // namespace
+
+TEST(BtDhtPeerSources, PexSendFailureCanRemovePeerInline) {
+    Reactor reactor;
+    FakeHost host;
+    // Keep connection owners alive until after the torrent has been destroyed.
+    std::unique_ptr<PeerConnection> failing, healthy, other;
+    Torrent t(reactor, host, magnet_info(), "");
+    auto fail_link = std::make_unique<PexTestLink>(true);
+    auto good_link = std::make_unique<PexTestLink>(false);
+    auto* good = good_link.get();
+    failing = std::make_unique<PeerConnection>(reactor, std::move(fail_link), true,
+        t.info_hash(), host.peer_id(), 0, &t, "192.0.2.1", 6881);
+    healthy = std::make_unique<PeerConnection>(reactor, std::move(good_link), true,
+        t.info_hash(), host.peer_id(), 0, &t, "192.0.2.2", 6882);
+    other = std::make_unique<PeerConnection>(reactor, std::make_unique<PexTestLink>(false), true,
+        t.info_hash(), host.peer_id(), 0, &t, "192.0.2.3", 6883);
+    t.start();
+    // Drive the observer seam directly, leaving only PEX writes on the fake links.
+    for (auto* pc : {failing.get(), healthy.get(), other.get()}) {
+        t.on_handshake(*pc, t.info_hash(), host.peer_id());
+        const auto handshake = ext::encode_handshake(0, pc->remote_port());
+        t.on_extended(*pc, 0, ByteView(handshake));
+    }
+    ASSERT_EQ(t.num_peers(), 3u);
+    ASSERT_TRUE(pump_until(reactor, [&] { return failing->closed(); }, 5000));
+    EXPECT_EQ(t.num_peers(), 2u);
+    EXPECT_FALSE(healthy->closed());
+    EXPECT_GT(good->writes, 0); // traversal must continue after removing the first peer
     t.stop();
 }

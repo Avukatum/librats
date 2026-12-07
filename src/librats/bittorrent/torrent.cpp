@@ -800,7 +800,10 @@ std::optional<ext::PexPeer> Torrent::dialable(PeerConnection& pc) const {
 }
 
 void Torrent::send_pex() {
-    for (PeerConnection* pc : peers_) {
+    // Sending can close a peer inline, erasing it from peers_ and pex_sent_.
+    // Iterate a snapshot, just as the other send-to-many paths do.
+    for (PeerConnection* pc : std::vector<PeerConnection*>(peers_)) {
+        if (!alive(pc)) continue;
         auto ext_it = peer_ext_.find(pc);
         if (ext_it == peer_ext_.end() || ext_it->second.ut_pex_id == 0) continue;
 
@@ -832,13 +835,18 @@ void Torrent::send_pex() {
                                                std::uint16_t(std::atoi(key.c_str() + c + 1))});
         }
 
-        if (!added.empty() || !dropped.empty()) {
-            pc->send_extended(ext_it->second.ut_pex_id, ByteView(ext::encode_pex(added, dropped)));
-            pex_last_tick_[pc] = tick_count_;
-        }
-
+        // Finish bookkeeping before calling out to the connection. A failed
+        // send calls on_closed() synchronously, which erases all this state.
+        // Never access sent or ext_it after that call, nor recreate a dead peer's
+        // last-tick entry.
         sent.clear();
         for (const auto& [key, ep] : current) sent.insert(key);
+
+        if (!added.empty() || !dropped.empty()) {
+            const auto id = ext_it->second.ut_pex_id;
+            pex_last_tick_[pc] = tick_count_;
+            pc->send_extended(id, ByteView(ext::encode_pex(added, dropped)));
+        }
     }
 }
 
