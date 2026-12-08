@@ -47,8 +47,11 @@ bool RpcManager::invoke(KrpcMessage& msg, const Address& to, const ObserverPtr& 
     if (data.empty()) return false;
 
     transport_.send(to, data);
+    sent_bytes_ += data.size();
+    const int kind = msg.query_type == KrpcQueryType::GetPeers ? int(msg.scrape) : -1;
+    if (kind >= 0) ++diagnostics_[kind].sent;
     obs->txn_ = t;
-    pending_[t] = Pending{obs, to, now};
+    pending_[t] = Pending{obs, to, now, kind};
     LOG_DEBUG("dht.rpc", "→ " << KrpcProtocol::query_type_to_string(msg.query_type)
                          << " to " << to.to_string() << " [txn " << t << "]");
     return true;
@@ -59,6 +62,7 @@ void RpcManager::send_oneshot(KrpcMessage& msg, const Address& to) {
     const std::vector<uint8_t> data = KrpcProtocol::encode_message(msg);
     if (!data.empty()) {
         transport_.send(to, data);
+        sent_bytes_ += data.size();
         LOG_DEBUG("dht.rpc", "→ " << KrpcProtocol::query_type_to_string(msg.query_type)
                              << " to " << to.to_string() << " (oneshot)");
     }
@@ -79,6 +83,18 @@ bool RpcManager::handle_response(const KrpcMessage& msg, const Address& from, Ti
     const ObserverPtr obs = it->second.obs;          // keep alive across the callback
     const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - it->second.sent).count();
     const uint16_t rtt = elapsed < 0 ? 0 : (elapsed > 0xfffe ? uint16_t(0xfffe) : uint16_t(elapsed));
+    const int kind = it->second.get_peers_kind;
+    if (kind >= 0) {
+        auto& d = diagnostics_[kind];
+        if (msg.type == KrpcMessageType::Error) ++d.errors;
+        else {
+            const bool sd = msg.BFsd.size() == 256, pe = msg.BFpe.size() == 256;
+            const unsigned mask = unsigned(!msg.peers.empty()) | (unsigned(sd || pe) << 1)
+                                | (unsigned(!msg.nodes.empty()) << 2);
+            ++d.replies[mask];
+            if (sd && pe) ++d.both_filters;
+        }
+    }
     pending_.erase(it);
 
     if (msg.type == KrpcMessageType::Error) {
@@ -112,7 +128,12 @@ void RpcManager::tick(TimePoint now) {
         // Only the *full* timeout is logged (a query truly gave up) — short timeouts just
         // widen the branch factor and fire constantly, so they stay silent.
         LOG_DEBUG("dht.rpc", "timeout " << short_hex(o->id()) << ' ' << o->endpoint().to_string());
-        cancel(o.get());
+        // Count only a still-matched transaction; short callbacks may cancel it.
+        auto it = pending_.find(o->txn_);
+        if (it != pending_.end() && it->second.obs.get() == o.get()) {
+            if (it->second.get_peers_kind >= 0) ++diagnostics_[it->second.get_peers_kind].timed_out;
+            pending_.erase(it);
+        }
         o->on_timeout(now);
     }
 }
@@ -120,7 +141,10 @@ void RpcManager::tick(TimePoint now) {
 void RpcManager::cancel(Observer* obs) {
     if (!obs) return;
     auto it = pending_.find(obs->txn_);
-    if (it != pending_.end() && it->second.obs.get() == obs) pending_.erase(it);
+    if (it != pending_.end() && it->second.obs.get() == obs) {
+        if (it->second.get_peers_kind >= 0) ++diagnostics_[it->second.get_peers_kind].cancelled;
+        pending_.erase(it);
+    }
 }
 
 } // namespace dht

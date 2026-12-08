@@ -325,7 +325,8 @@ void Client::connect_peer_tcp(Torrent& torrent, const PeerList::Endpoint& endpoi
     });
     pending_connects_.emplace(s, deadline);
 
-    reactor_.add(s, PollOut, [this, ih, s, ip, port, enc](std::uint32_t) {
+    const auto diag_owner = torrent.lifetime_token();
+    reactor_.add(s, PollOut, [this, ih, s, ip, port, enc, diag_owner](std::uint32_t) {
         auto pending = pending_connects_.find(s);
         if (pending == pending_connects_.end()) return;  // the deadline already reclaimed it
         reactor_.cancel(pending->second);
@@ -338,6 +339,8 @@ void Client::connect_peer_tcp(Torrent& torrent, const PeerList::Endpoint& endpoi
             if (t) t->on_connect_failed(ip, port);
             return;
         }
+        if (auto owner = diag_owner.lock(); owner && owner->load(std::memory_order_acquire))
+            t->note_metadata_tcp_connected();
         auto pc = std::make_unique<PeerConnection>(reactor_,
                                                    std::make_unique<TcpPeerLink>(reactor_, s),
                                                    /*outgoing=*/true, t->info_hash(), peer_id_,

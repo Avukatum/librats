@@ -139,3 +139,37 @@ TEST(DhtRpcManager, ShortThenFullTimeout) {
     EXPECT_EQ(obs->timeouts, 1);
     EXPECT_EQ(rpc.outstanding(), 0u);
 }
+
+TEST(DhtRpcManager, GetPeersDiagnosticsSeparatesRepliesTimeoutAndCancel) {
+    RecordingTransport tp;
+    RpcManager rpc(tp);
+    const Address to("1.2.3.4", 6881);
+    auto send = [&](bool scrape) {
+        auto obs = std::make_shared<TestObserver>(nid(1), to);
+        auto q = KrpcProtocol::create_get_peers_query("", nid(0), nid(2));
+        q.scrape = scrape;
+        EXPECT_TRUE(rpc.invoke(q, to, obs, at(0)));
+        return obs;
+    };
+    auto plain = send(false);
+    auto r = KrpcProtocol::create_get_peers_response(sent_txn(tp, 0), nid(1), {to}, "token");
+    EXPECT_TRUE(rpc.handle_response(r, to, at(1)));
+    auto scrape = send(true);
+    r.transaction_id = sent_txn(tp, 1);
+    r.BFsd = std::string(256, 'x');
+    r.BFpe = std::string(256, 'y');
+    EXPECT_TRUE(rpc.handle_response(r, to, at(1)));
+    auto cancelled = send(true);
+    rpc.cancel(cancelled.get());
+    auto timeout = send(true);
+    rpc.tick(at(16));
+    const auto& d = rpc.query_diagnostics();
+    EXPECT_EQ(d[0].sent, 1u);
+    EXPECT_EQ(d[0].replies[1], 1u);
+    EXPECT_EQ(d[1].sent, 3u);
+    EXPECT_EQ(d[1].replies[3], 1u);
+    EXPECT_EQ(d[1].both_filters, 1u);
+    EXPECT_EQ(d[1].cancelled, 1u);
+    EXPECT_EQ(d[1].timed_out, 1u);
+    EXPECT_GT(rpc.sent_bytes(), 0u);
+}

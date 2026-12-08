@@ -166,6 +166,8 @@ private:
     TimePoint last_refresh_{};
     TimePoint last_self_refresh_{};
     TimePoint last_state_log_{};
+    std::optional<TimePoint> diagnostics_since_;
+    uint64_t received_bytes_ = 0, scrape_lookups_ = 0, scrape_cache_hits_ = 0, scrape_joins_ = 0;
 
     // The most recent model time, stamped at every entry point (on_datagram / tick /
     // start_lookup / bootstrap). Lets a lookup's done-callback measure its own duration

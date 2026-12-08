@@ -65,6 +65,7 @@ Node::Node(Transport& transport, const NodeId& self, bool ipv6)
 
 void Node::on_datagram(const std::vector<uint8_t>& data, const Address& from, TimePoint now) {
     now_ = now;
+    received_bytes_ += data.size();
     if (!dos_.allow(from.ip, now)) return;  // flooding source — ignore
 
     auto msg = KrpcProtocol::decode_message(data);
@@ -205,7 +206,10 @@ void Node::send_message(const KrpcMessage& msg, const Address& to) {
         out.external_port = to.port;
     }
     const auto data = KrpcProtocol::encode_message(out);
-    if (!data.empty()) transport_.send(to, data);
+    if (!data.empty()) {
+        rpc_.note_response_bytes(data.size());
+        transport_.send(to, data);
+    }
 }
 
 void Node::ping(const NodeId& id, const Address& ep, TimePoint now) {
@@ -354,6 +358,7 @@ void Node::remember_scrape(const FindPeers& lookup, TimePoint now) {
 }
 
 void Node::start_scrape_lookup(const InfoHash& hash, std::vector<DhtScrapeCallback> callbacks, TimePoint now) {
+    ++scrape_lookups_;
     auto lookup = std::make_unique<FindPeers>(table_, rpc_, self_, hash,
         FindPeers::PeersCallback{}, FindPeers::DoneCallback{});
     lookup->detach_peer_callbacks();
@@ -378,6 +383,7 @@ void Node::request_scrape(const InfoHash& hash, DhtScrapeCallback cb, TimePoint 
         ((usable_scrape(it->second.stats) && now - it->second.sampled < kScrapeCacheAge) ||
          (it->second.stats.requested && it->second.stats.completed &&
           now - it->second.sampled < std::chrono::seconds(60)))) {
+        ++scrape_cache_hits_;
         auto stats = it->second.stats;
         // Consume once: a later explicit refresh should measure the swarm again.
         // The metadata producer may still send readiness updates; retain its mark.
@@ -387,6 +393,7 @@ void Node::request_scrape(const InfoHash& hash, DhtScrapeCallback cb, TimePoint 
         return;
     }
     if (active) {
+        ++scrape_joins_;
         // A subscriber must not change a normal peer lookup into a scrape-only
         // lookup. If it never sent scrape=1, use one fallback after completion.
         active->subscribe_scrape([this, hash, cb = std::move(cb), allow_unsent_retry](const DhtScrapeStats& result) mutable {
@@ -498,6 +505,27 @@ void Node::tick(TimePoint now) {
         start_lookup(std::make_unique<FindPeers>(table_, rpc_, self_, self_,
                          FindPeers::PeersCallback{}, FindPeers::DoneCallback{}), now);
         last_self_refresh_ = now;
+    }
+
+    if (!diagnostics_since_) diagnostics_since_ = now;
+    if (now - *diagnostics_since_ >= std::chrono::seconds(60)) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(now - *diagnostics_since_).count();
+        diagnostics_since_ = now;
+        for (int kind = 0; kind < 2; ++kind) {
+            const auto& d = rpc_.query_diagnostics()[kind];
+            LOG_INFO("dht.diag", "DHT get_peers stats family=" << (ipv6_ ? 6 : 4)
+                << " intervalMs=" << elapsed << " scrape=" << kind << " sent=" << d.sent
+                << " empty=" << d.replies[0] << " peersOnly=" << d.replies[1]
+                << " filtersOnly=" << d.replies[2] << " peersFilters=" << d.replies[3]
+                << " nodesOnly=" << d.replies[4] << " peersNodes=" << d.replies[5]
+                << " filtersNodes=" << d.replies[6] << " peersFiltersNodes=" << d.replies[7]
+                << " bothFilters=" << d.both_filters << " errors=" << d.errors
+                << " timeout=" << d.timed_out << " cancelled=" << d.cancelled);
+        }
+        LOG_INFO("dht.diag", "DHT traffic stats family=" << (ipv6_ ? 6 : 4)
+            << " intervalMs=" << elapsed << " txPayloadBytes=" << rpc_.sent_bytes()
+            << " rxPayloadBytes=" << received_bytes_ << " scrapeLookups=" << scrape_lookups_
+            << " scrapeCacheHits=" << scrape_cache_hits_ << " scrapeJoins=" << scrape_joins_);
     }
 
     // DEBUG heartbeat: periodic activity counters plus a pretty routing-table dump, so

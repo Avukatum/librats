@@ -18,6 +18,7 @@
 #include "librats/dht/observer.h"
 #include "librats/dht/transport.h"
 
+#include <array>
 #include <chrono>
 #include <cstddef>
 #include <cstdint>
@@ -59,17 +60,32 @@ public:
 
     std::size_t outstanding() const noexcept { return pending_.size(); }
 
+    // Lifetime counters on the DHT actor thread. Query kinds 0/1 = plain/scrape.
+    // Response mask: bit 0 peers, bit 1 at least one valid Bloom filter,
+    // bit 2 DHT nodes. Errors, timeouts and abandoned transactions are separate.
+    struct QueryDiagnostics {
+        uint64_t sent = 0, errors = 0, timed_out = 0, cancelled = 0;
+        uint64_t both_filters = 0;
+        std::array<uint64_t, 8> replies{};
+    };
+    const std::array<QueryDiagnostics, 2>& query_diagnostics() const { return diagnostics_; }
+    uint64_t sent_bytes() const { return sent_bytes_; }
+    void note_response_bytes(std::size_t size) { sent_bytes_ += size; }
+
 private:
     struct Pending {
         ObserverPtr obs;
         Address     endpoint;
         TimePoint   sent;
+        int get_peers_kind = -1;
     };
 
     uint16_t next_txn();
 
     Transport& transport_;
     std::unordered_map<uint16_t, Pending> pending_;
+    std::array<QueryDiagnostics, 2> diagnostics_{};
+    uint64_t sent_bytes_ = 0;
     std::mt19937 rng_;  // seeds unpredictable transaction ids (anti-spoofing)
 };
 

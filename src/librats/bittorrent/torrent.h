@@ -127,8 +127,11 @@ public:
     void set_metadata_only(bool prefer_dht_node = false) noexcept {
         metadata_only_ = true;
         prefer_dht_node_ = prefer_dht_node;
+        metadata_diag_start_ = std::chrono::steady_clock::now();
     }
     bool is_metadata_only() const noexcept { return metadata_only_; }
+    // TCP completion is recorded only for the original temporary torrent.
+    void note_metadata_tcp_connected();
     std::weak_ptr<std::atomic<bool>> lifetime_token() const noexcept { return alive_; }
     void set_metadata_failure_callback(std::function<void(const std::string&)> cb) {
         on_metadata_failed_ = std::move(cb);
@@ -286,6 +289,16 @@ private:
     void select_metadata_source();
     void reset_metadata_assembly();
     void reject_metadata_source(PeerConnection& pc);
+    // First milestones in elapsed milliseconds, -1 means not reached.
+    using MetadataClock = std::chrono::steady_clock;
+    MetadataClock::time_point metadata_diag_start_{};
+    int64_t first_peer_ms_ = -1, first_dial_ms_ = -1, first_tcp_ms_ = -1;
+    int64_t first_handshake_ms_ = -1, first_extended_ms_ = -1, first_source_ms_ = -1;
+    int64_t first_piece_ms_ = -1, first_verify_ms_ = -1, completed_ms_ = -1;
+    int64_t verification_us_ = 0;
+    unsigned verification_attempts_ = 0;
+    int64_t metadata_elapsed_ms() const;
+    void mark_metadata_milestone(int64_t& value);
     bool metadata_only_ = false;
     bool prefer_dht_node_ = false;
     unsigned metadata_verification_failures_ = 0;

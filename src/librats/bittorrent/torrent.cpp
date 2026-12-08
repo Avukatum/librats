@@ -22,6 +22,16 @@ Torrent::~Torrent() {
     // Invalidate the liveness token before tearing down: stop() joins the disk /
     // tracker workers, and a completion a worker posts during that join lands in
     // the reactor queue after `this` is gone — the guard in post() drops it.
+    if (metadata_only_) {
+        LOG_INFO("bt.meta", "Metadata milestones hash=" << to_hex(info_hash())
+            << " lifetimeMs=" << metadata_elapsed_ms() << " firstPeerMs=" << first_peer_ms_
+            << " firstDialMs=" << first_dial_ms_ << " firstTcpMs=" << first_tcp_ms_
+            << " firstHandshakeMs=" << first_handshake_ms_ << " firstExtendedMs=" << first_extended_ms_
+            << " firstSourceMs=" << first_source_ms_ << " firstPieceMs=" << first_piece_ms_
+            << " firstVerifyMs=" << first_verify_ms_ << " completedMs=" << completed_ms_
+            << " verificationUs=" << verification_us_ << " verificationAttempts=" << verification_attempts_
+            << " lastStage=" << metadata_stage());
+    }
     alive_->store(false, std::memory_order_release);
     stop();
 }
@@ -185,16 +195,34 @@ void Torrent::resume() {
     try_connect();
 }
 
+int64_t Torrent::metadata_elapsed_ms() const {
+    return std::chrono::duration_cast<std::chrono::milliseconds>(
+        MetadataClock::now() - metadata_diag_start_).count();
+}
+
+void Torrent::mark_metadata_milestone(int64_t& value) {
+    if (metadata_only_ && value < 0) value = metadata_elapsed_ms();
+}
+
+void Torrent::note_metadata_tcp_connected() {
+    mark_metadata_milestone(first_tcp_ms_);
+}
+
 void Torrent::add_peer(const std::string& ip, std::uint16_t port) {
-    if (peer_list_.add(ip, port, PeerSource::Tracker) && running_ && !paused_)
+    if (peer_list_.add(ip, port, PeerSource::Tracker) && running_ && !paused_) {
+        mark_metadata_milestone(first_peer_ms_);
         post([this] { try_connect(); });
+    }
 }
 
 std::function<void(const std::string&, std::uint16_t)> Torrent::dht_peer_sink() {
     // A replacement may have the same hash. Check this instance's token.
     return [this, token = alive_](const std::string& ip, std::uint16_t port) {
         if (!token->load(std::memory_order_acquire)) return;
-        if (peer_list_.add(ip, port, PeerSource::Dht)) try_connect();
+        if (peer_list_.add(ip, port, PeerSource::Dht)) {
+            mark_metadata_milestone(first_peer_ms_);
+            try_connect();
+        }
     };
 }
 
@@ -202,6 +230,7 @@ void Torrent::try_connect() {
     if (!running_ || paused_ || peers_.size() >= kMaxPeers) return;
     auto candidates = peer_list_.connect_candidates(kMaxPeers - peers_.size(),
                                                     PeerList::Clock::now());
+    if (!candidates.empty()) mark_metadata_milestone(first_dial_ms_);
     for (const auto& c : candidates) host_.connect_peer(*this, c);
 }
 
@@ -282,6 +311,7 @@ void Torrent::on_handshake(PeerConnection& pc, const InfoHash&, const PeerId&) {
     // (H3) — otherwise a flood of incoming handshakes grows peers_ without bound.
     if (peers_.size() >= kMaxPeers) { pc.close("too many peers"); return; }
     peers_.push_back(&pc);
+    mark_metadata_milestone(first_handshake_ms_);
     outstanding_[&pc] = 0;
     recent_down_[&pc] = 0;
     peer_list_.set_connected(pc.remote_ip(), pc.remote_port(), pc.encrypted(), pc.transport());
@@ -671,6 +701,7 @@ void Torrent::refresh_metadata_source() {
 void Torrent::handle_ext_handshake(PeerConnection& pc, ByteView payload) {
     auto pe = ext::decode_handshake(payload);
     if (!pe) return;
+    mark_metadata_milestone(first_extended_ms_);
     peer_ext_[&pc] = *pe;
     if (metadata_only_ && !has_metadata_) {
         if (metadata_owner_ == &pc && (pe->ut_metadata_id == 0 || pe->metadata_size != metadata_size_))
@@ -726,6 +757,7 @@ void Torrent::select_metadata_source() {
             it->second.metadata_size > kMaxMetadataSize ||
             rejected_metadata_sources_.count(pc->remote_ip() + ":" + std::to_string(pc->remote_port()))) continue;
         metadata_owner_ = pc;
+        mark_metadata_milestone(first_source_ms_);
         ensure_metadata_buffer(it->second.metadata_size);
         refresh_metadata_source();
         request_metadata(*pc);
@@ -797,11 +829,21 @@ void Torrent::on_metadata_piece(std::uint32_t piece, std::uint32_t total_size, B
 
     std::copy(block.begin(), block.end(), metadata_buf_.begin() + std::ptrdiff_t(off));
     metadata_have_[piece] = true;
+    mark_metadata_milestone(first_piece_ms_);
     if (++metadata_received_ == metadata_pieces_) try_complete_metadata();
 }
 
 void Torrent::try_complete_metadata() {
-    if (info_.set_metadata(metadata_buf_)) {       // verifies SHA-1 == info-hash
+    mark_metadata_milestone(first_verify_ms_);
+    const auto verify_start = MetadataClock::now();
+    const bool valid = info_.set_metadata(metadata_buf_); // verifies SHA-1 == info-hash
+    if (metadata_only_) {
+        verification_us_ += std::chrono::duration_cast<std::chrono::microseconds>(
+            MetadataClock::now() - verify_start).count();
+        ++verification_attempts_;
+    }
+    if (valid) {
+        mark_metadata_milestone(completed_ms_);
         has_metadata_ = true;
         refresh_metadata_source();
         LOG_INFO("bt.meta", short_hash(info_hash()) << " ✓ metadata resolved: \"" << info_.name()
