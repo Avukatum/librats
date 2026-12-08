@@ -227,7 +227,11 @@ void Torrent::tick() {
     check_request_timeouts();  // free blocks stuck on stalled peers before anything else
 
     // Ask the DHT for fresh peers periodically (every ~30 s).
-    if (tick_count_ % 30 == 1) {
+    const bool direct_fallback = prefer_dht_node_ &&
+        ((tick_count_ == 4 && !metadata_source_available_) || tick_count_ == 8);
+    if ((!prefer_dht_node_ && tick_count_ % 30 == 1) ||
+        (metadata_only_ && !has_metadata_ && direct_fallback)) {
+        if (prefer_dht_node_) LOG_INFO("bt.meta", short_hash(info_hash()) << " BEP51 DHT fallback");
         LOG_DEBUG("bt.torrent", short_hash(info_hash()) << " → DHT get_peers");
         host_.find_peers_via_dht(info_hash(), dht_peer_sink());
     }
@@ -238,7 +242,7 @@ void Torrent::tick() {
     // sees the very peers we are looking for. Dropping them meant a magnet waited
     // for the *next* find_peers round (~30 s) to be told about addresses the node
     // already had in hand — half the wait before the first live peer, for nothing.
-    if (tick_count_ % 900 == 5) {
+    if (!metadata_only_ && tick_count_ % 900 == 5) {
         LOG_DEBUG("bt.torrent", short_hash(info_hash()) << " → DHT announce_peer port "
                                 << host_.listen_port());
         host_.announce_to_dht(info_hash(), host_.listen_port(), dht_peer_sink());
@@ -692,12 +696,15 @@ void Torrent::ensure_metadata_buffer(std::uint32_t total_size) {
 }
 
 void Torrent::request_metadata(PeerConnection& pc) {
-    if (has_metadata_ || metadata_pieces_ == 0) return;
+    if (has_metadata_ || metadata_pieces_ == 0 ||
+        (metadata_only_ && metadata_verification_failures_ >= 3)) return;
     auto it = peer_ext_.find(&pc);
-    if (it == peer_ext_.end() || it->second.ut_metadata_id == 0) return;
-    for (std::uint32_t p = 0; p < metadata_pieces_; ++p)
+    if (it == peer_ext_.end() || it->second.ut_metadata_id == 0 ||
+        it->second.metadata_size != metadata_size_) return;
+    const auto id = it->second.ut_metadata_id; // send can close and erase peer_ext_
+    for (std::uint32_t p = 0; p < metadata_pieces_ && alive(&pc); ++p)
         if (!metadata_have_[p])
-            pc.send_extended(it->second.ut_metadata_id, ByteView(ext::encode_metadata_request(p)));
+            pc.send_extended(id, ByteView(ext::encode_metadata_request(p)));
 }
 
 void Torrent::handle_ut_metadata(PeerConnection& pc, ByteView payload) {
@@ -722,7 +729,10 @@ void Torrent::handle_ut_metadata(PeerConnection& pc, ByteView payload) {
         }
         pc.send_extended(id, ByteView(ext::encode_metadata_reject(msg->piece)));
     } else if (msg->type == ext::MetadataType::Data) {
-        on_metadata_piece(msg->piece, msg->total_size, ByteView(msg->block));
+        const auto it = peer_ext_.find(&pc);
+        if (it != peer_ext_.end() && it->second.ut_metadata_id != 0 &&
+            it->second.metadata_size == msg->total_size)
+            on_metadata_piece(msg->piece, msg->total_size, ByteView(msg->block));
     } else if (msg->type == ext::MetadataType::Reject && !has_metadata_) {
         // A rejecting source is not a reason to suppress ordinary peer discovery.
         const auto it = peer_ext_.find(&pc);
@@ -733,9 +743,10 @@ void Torrent::handle_ut_metadata(PeerConnection& pc, ByteView payload) {
 }
 
 void Torrent::on_metadata_piece(std::uint32_t piece, std::uint32_t total_size, ByteView block) {
-    if (has_metadata_) return;
+    if (has_metadata_ || (metadata_only_ && metadata_verification_failures_ >= 3)) return;
     ensure_metadata_buffer(total_size);
-    if (metadata_size_ == 0 || piece >= metadata_pieces_ || metadata_have_[piece]) return;
+    if (metadata_size_ == 0 || total_size != metadata_size_ ||
+        piece >= metadata_pieces_ || metadata_have_[piece]) return;
 
     const std::uint32_t off    = piece * kMetadataPieceSize;
     const std::uint32_t expect = (std::min)(kMetadataPieceSize, metadata_size_ - off);
@@ -753,13 +764,19 @@ void Torrent::try_complete_metadata() {
         LOG_INFO("bt.meta", short_hash(info_hash()) << " ✓ metadata resolved: \"" << info_.name()
                             << "\" " << info_.num_pieces() << " pieces, " << info_.total_size() << " bytes");
         if (on_metadata_) on_metadata_(info_);
-        promote_to_downloading();
+        if (!metadata_only_) promote_to_downloading();
     } else {
-        // Verification failed — discard and re-request from every peer.
-        LOG_WARN("bt.meta", short_hash(info_hash()) << " ✗ metadata verification failed, re-requesting");
+        ++metadata_verification_failures_;
         std::fill(metadata_have_.begin(), metadata_have_.end(), false);
         metadata_received_ = 0;
-        for (PeerConnection* pc : peers_) request_metadata(*pc);
+        if (metadata_only_ && metadata_verification_failures_ >= 3) {
+            LOG_WARN("bt.meta", short_hash(info_hash()) << " metadata verification retry limit");
+            if (on_metadata_failed_) on_metadata_failed_("metadata verification retry limit");
+            return;
+        }
+        LOG_WARN("bt.meta", short_hash(info_hash()) << " metadata verification failed, re-requesting");
+        for (PeerConnection* pc : std::vector<PeerConnection*>(peers_))
+            if (alive(pc)) request_metadata(*pc);
     }
 }
 

@@ -107,7 +107,10 @@ public:
     void set_spider_announce_callback(SpiderAnnounceCallback callback);
     void set_spider_ignore(bool ignore);
     bool is_spider_ignoring() const;
-    void spider_walk(bool sample = false);
+    void set_spider_sample_callback(SpiderAnnounceCallback callback);
+    void set_spider_get_peers_callback(SpiderAnnounceCallback callback);
+    void spider_walk(bool sample = false, bool passive = true);
+    bool get_peers_from_node(const InfoHash& hash, const Address& source, PeerDiscoveryCallback callback);
     size_t get_spider_pool_size() const;
     size_t get_spider_visited_count() const;
     void clear_spider_state();

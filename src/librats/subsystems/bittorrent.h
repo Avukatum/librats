@@ -88,7 +88,9 @@ public:
     void   set_spider_announce_callback(SpiderAnnounceCallback callback);
     void   set_spider_ignore(bool ignore);
     bool   is_spider_ignoring() const;
-    void   spider_walk(bool sample = false);
+    void   set_spider_sample_callback(SpiderAnnounceCallback callback);
+    void   set_spider_get_peers_callback(SpiderAnnounceCallback callback);
+    void   spider_walk(bool sample = false, bool passive = true);
     size_t spider_pool_size() const;
     size_t spider_visited_count() const;
     void   clear_spider_state();
@@ -113,12 +115,16 @@ public:
                                         const std::string& ip, uint16_t port,
                                         MetadataCallback callback, int timeout_ms = 60000);
 
+    // The endpoint is a DHT node, never a BitTorrent peer.
+    void get_torrent_metadata_from_dht_node(const std::string& info_hash_hex,
+                                            const Address& source, MetadataCallback callback, int timeout_ms = 60000);
+
 private:
     /// The DHT the client is actually using (the shared node DHT), or nullptr.
     DhtClient* active_dht() const;
 
     void fetch_metadata_impl(const std::string& info_hash_hex, const std::string& ip,
-                             uint16_t port, bool direct, MetadataCallback callback, int timeout_ms);
+                             uint16_t port, bool direct, MetadataCallback callback, int timeout_ms, Address source = {});
 
     Config                              config_;
     ServiceRegistry*                    services_ = nullptr;

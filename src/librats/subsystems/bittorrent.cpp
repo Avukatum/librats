@@ -98,8 +98,14 @@ bool Bittorrent::is_spider_ignoring() const {
     return d && d->is_spider_ignoring();
 }
 
-void Bittorrent::spider_walk(bool sample) {
-    if (auto* d = active_dht()) d->spider_walk(sample);
+void Bittorrent::set_spider_sample_callback(SpiderAnnounceCallback callback) {
+    if (auto* d = active_dht()) d->set_spider_sample_callback(std::move(callback));
+}
+void Bittorrent::set_spider_get_peers_callback(SpiderAnnounceCallback callback) {
+    if (auto* d = active_dht()) d->set_spider_get_peers_callback(std::move(callback));
+}
+void Bittorrent::spider_walk(bool sample, bool passive) {
+    if (auto* d = active_dht()) d->spider_walk(sample, passive);
 }
 
 size_t Bittorrent::spider_pool_size() const {
@@ -131,9 +137,14 @@ void Bittorrent::get_torrent_metadata_from_peer(const std::string& info_hash_hex
     fetch_metadata_impl(info_hash_hex, ip, port, /*direct=*/true, std::move(callback), timeout_ms);
 }
 
+void Bittorrent::get_torrent_metadata_from_dht_node(const std::string& info_hash_hex,
+                                                    const Address& source, MetadataCallback callback, int timeout_ms) {
+    fetch_metadata_impl(info_hash_hex, "", 0, false, std::move(callback), timeout_ms, source);
+}
+
 void Bittorrent::fetch_metadata_impl(const std::string& info_hash_hex, const std::string& ip,
                                      uint16_t port, bool direct, MetadataCallback callback,
-                                     int timeout_ms) {
+                                     int timeout_ms, Address source) {
     if (!client_) {
         if (callback) callback(bittorrent::TorrentInfo{}, false, "bittorrent not running");
         return;
@@ -150,6 +161,8 @@ void Bittorrent::fetch_metadata_impl(const std::string& info_hash_hex, const std
         bool                    done = false;
         bool                    success = false;
         bittorrent::TorrentInfo info;
+        std::string error = "metadata timeout";
+        bool owned = false; // reactor thread only
     };
     auto state = std::make_shared<State>();
 
@@ -164,7 +177,24 @@ void Bittorrent::fetch_metadata_impl(const std::string& info_hash_hex, const std
 
     // All Client mutations happen on its reactor thread.
     const std::string magnet = "magnet:?xt=urn:btih:" + info_hash_hex;
-    client_->reactor().post([this, magnet, ip, port, direct, state] {
+    client_->reactor().post([this, magnet, ip, port, direct, state, source, hash = *ih] {
+        {
+            std::lock_guard<std::mutex> lk(meta_mutex_);
+            if (state->done || meta_stopping_) return;
+        }
+        // Never replace a real download's callback or remove its torrent.
+        if (auto* existing = client_->get_torrent(hash)) {
+            std::lock_guard<std::mutex> lk(meta_mutex_);
+            if (existing->has_metadata()) {
+                state->info = existing->torrent_info();
+                state->success = true;
+            } else {
+                state->error = "torrent already active";
+            }
+            state->done = true;
+            meta_cv_.notify_all();
+            return;
+        }
         bittorrent::Torrent* t = client_->add_magnet(magnet);
         if (!t) {
             std::lock_guard<std::mutex> lk(meta_mutex_);
@@ -172,6 +202,15 @@ void Bittorrent::fetch_metadata_impl(const std::string& info_hash_hex, const std
             meta_cv_.notify_all();
             return;
         }
+        state->owned = true;
+        t->set_metadata_only(source.is_valid());
+        t->set_metadata_failure_callback([this, state](const std::string& error) {
+            std::lock_guard<std::mutex> lk(meta_mutex_);
+            if (state->done) return;
+            state->error = error;
+            state->done = true;
+            meta_cv_.notify_all();
+        });
         t->set_metadata_callback([this, state](const bittorrent::TorrentInfo& info) {
             std::lock_guard<std::mutex> lk(meta_mutex_);
             if (state->done) return;
@@ -181,11 +220,15 @@ void Bittorrent::fetch_metadata_impl(const std::string& info_hash_hex, const std
             meta_cv_.notify_all();
         });
         if (direct && !ip.empty() && port != 0) t->add_peer(ip, port);
+#ifdef RATS_SEARCH_FEATURES
+        if (source.is_valid()) client_->prioritize_dht_node(hash, source);
+#endif
     });
 
     std::thread([this, ih = *ih, callback = std::move(callback), timeout_ms, state] {
         bool                    success = false;
         bittorrent::TorrentInfo info;
+        std::string error;
         {
             std::unique_lock<std::mutex> wl(meta_mutex_);
             meta_cv_.wait_for(wl, std::chrono::milliseconds(timeout_ms),
@@ -193,14 +236,21 @@ void Bittorrent::fetch_metadata_impl(const std::string& info_hash_hex, const std
             state->done = true;  // block any late metadata callback
             success = state->success;
             info    = state->info;
+            error   = meta_stopping_ && !success ? "shutting down" : state->error;
         }
 
         // Drop the temporary torrent on the reactor thread. client_ is alive:
         // stop() waits on meta_drain_cv_ until meta_inflight_ hits 0.
-        if (client_) client_->reactor().post([this, ih] { client_->remove_torrent(ih); });
+        if (client_) client_->reactor().post([this, ih, state, success] {
+            if (!state->owned) return;
+            if (auto* t = client_->get_torrent(ih)) {
+                if (!success) LOG_INFO("bt.meta", bittorrent::to_hex(ih) << " metadata ended at " << t->metadata_stage());
+                client_->remove_torrent(ih);
+            }
+        });
 
         if (callback)
-            callback(info, success, success ? std::string() : std::string("metadata timeout"));
+            callback(info, success, success ? std::string() : error);
 
         std::lock_guard<std::mutex> dl(meta_mutex_);
         --meta_inflight_;

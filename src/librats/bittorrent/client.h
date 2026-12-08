@@ -184,6 +184,11 @@ public:
     void       set_external_dht(DhtClient* dht) noexcept { dht_ = dht; }
     DhtClient* get_dht_client() const noexcept { return dht_; }
 
+#ifdef RATS_SEARCH_FEATURES
+    // Reactor-thread only. Prioritize a known sampling DHT node.
+    void prioritize_dht_node(const InfoHash& hash, const Address& source);
+#endif
+
     // ---- TorrentHost ----
     void          connect_peer(Torrent& torrent, const PeerList::Endpoint& peer) override;
     const PeerId& peer_id() const override { return peer_id_; }

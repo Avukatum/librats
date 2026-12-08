@@ -497,9 +497,29 @@ bool DhtClient::is_spider_ignoring() const {
     const auto lock = impl_->lock_lifetime();
     return impl_->running.load() && impl_->node->is_spider_ignoring();
 }
-void DhtClient::spider_walk(bool sample) {
+void DhtClient::set_spider_sample_callback(SpiderAnnounceCallback callback) {
     const auto lock = impl_->lock_lifetime();
-    if (impl_->running.load()) impl_->runner->post([this, sample] { impl_->node->spider_walk(Impl::now(), sample); });
+    if (impl_->running.load())
+        impl_->runner->post([this, callback]() mutable { impl_->node->set_spider_sample_callback(std::move(callback)); });
+}
+void DhtClient::set_spider_get_peers_callback(SpiderAnnounceCallback callback) {
+    const auto lock = impl_->lock_lifetime();
+    if (impl_->running.load())
+        impl_->runner->post([this, callback]() mutable { impl_->node->set_spider_get_peers_callback(std::move(callback)); });
+}
+void DhtClient::spider_walk(bool sample, bool passive) {
+    const auto lock = impl_->lock_lifetime();
+    if (impl_->running.load()) impl_->runner->post([this, sample, passive] { impl_->node->spider_walk(Impl::now(), sample, passive); });
+}
+bool DhtClient::get_peers_from_node(const InfoHash& hash, const Address& source, PeerDiscoveryCallback callback) {
+    const auto lock = impl_->lock_lifetime();
+    if (!impl_->running.load() || !source.is_valid()) return false;
+    impl_->runner->post([this, hash, source, callback] {
+        impl_->node->get_peers_from_node(hash, source, [hash, callback](const std::vector<Address>& peers) {
+            if (callback) { try { callback(peers, hash); } catch (...) {} }
+        }, Impl::now());
+    });
+    return true;
 }
 size_t DhtClient::get_spider_pool_size() const {
     const auto lock = impl_->lock_lifetime();

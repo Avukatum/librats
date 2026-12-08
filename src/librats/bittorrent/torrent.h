@@ -122,6 +122,24 @@ public:
     /// Fired once when metadata is obtained for a magnet torrent (with the completed info).
     void set_metadata_callback(std::function<void(const TorrentInfo&)> cb) { on_metadata_ = std::move(cb); }
 
+    // Only temporary indexer magnets use this mode; normal downloads keep
+    // their previous behavior. Set on the reactor before the first tick.
+    void set_metadata_only(bool prefer_dht_node = false) noexcept {
+        metadata_only_ = true;
+        prefer_dht_node_ = prefer_dht_node;
+    }
+    void set_metadata_failure_callback(std::function<void(const std::string&)> cb) {
+        on_metadata_failed_ = std::move(cb);
+    }
+    const char* metadata_stage() const noexcept {
+        if (has_metadata_) return "complete";
+        if (metadata_verification_failures_) return "verification";
+        if (metadata_received_) return "partial metadata";
+        if (metadata_size_) return "extended handshake";
+        if (!peers_.empty()) return "peer handshake";
+        return "peer discovery or connection";
+    }
+
     // ---- fast resume ----
     /// Apply saved resume state. Call before start(): the recorded have-bitfield
     /// is trusted (those pieces skip the hash check), and an embedded info dict
@@ -261,6 +279,10 @@ private:
     int                                                               progress_logged_ = -1;      ///< last download %-decile logged at INFO (avoids per-piece spam)
 
     // ut_metadata (BEP 9) assembly state, used while we lack metadata.
+    bool metadata_only_ = false;
+    bool prefer_dht_node_ = false;
+    unsigned metadata_verification_failures_ = 0;
+    std::function<void(const std::string&)> on_metadata_failed_;
     Bytes             metadata_buf_;
     std::uint32_t     metadata_size_     = 0;
     std::uint32_t     metadata_pieces_   = 0;

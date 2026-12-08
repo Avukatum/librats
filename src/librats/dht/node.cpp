@@ -90,6 +90,19 @@ void Node::on_datagram(const std::vector<uint8_t>& data, const Address& from, Ti
 void Node::handle_query(const KrpcMessage& msg, const Address& from, TimePoint now) {
 #ifdef RATS_SEARCH_FEATURES
     const bool spider = spider_mode_.load();
+    // Observe decoded, rate-limited incoming get_peers even in the ignore phase.
+    // The UDP sender is not necessarily a BitTorrent peer. Bound callbacks per
+    // second in addition to the per-IP DoS limiter.
+    if (spider && spider_get_peers_ && msg.query_type == KrpcQueryType::GetPeers) {
+        if (!get_peers_window_ || now - *get_peers_window_ >= std::chrono::seconds(1)) {
+            get_peers_window_ = now;
+            get_peers_delivered_ = 0;
+        }
+        if (get_peers_delivered_ < 32) {
+            ++get_peers_delivered_;
+            spider_get_peers_(msg.info_hash, from);
+        }
+    }
     // While ignoring, still take announce_peer (the whole point of a crawl) but drop the rest.
     if (spider && spider_ignore_.load() && msg.query_type != KrpcQueryType::AnnouncePeer) return;
     // Answer with a neighbour id only to IPs we've crawled, so we don't pollute organic peers.
@@ -168,7 +181,7 @@ void Node::handle_query(const KrpcMessage& msg, const Address& from, TimePoint n
             const Address peer(from.ip, port);
             peers_.store(msg.info_hash, peer, now);
 #ifdef RATS_SEARCH_FEATURES
-            if (spider && spider_announce_) spider_announce_(msg.info_hash, peer);
+            if (spider && spider_announce_ && peer.is_valid()) spider_announce_(msg.info_hash, peer);
 #endif
             send_message(KrpcProtocol::create_announce_peer_response(msg.transaction_id, reply_id(msg.info_hash)), from);
             break;
@@ -627,7 +640,7 @@ void Node::clear_spider_state() {
     spider_contacted_ips_.clear();
 }
 
-void Node::spider_walk(TimePoint now, bool sample) {
+void Node::spider_walk(TimePoint now, bool sample, bool passive) {
     static thread_local std::mt19937 gen(std::random_device{}());
 
     if (spider_visited_.size() >= kMaxSpiderVisited) spider_visited_.clear();
@@ -650,6 +663,17 @@ void Node::spider_walk(TimePoint now, bool sample) {
         }
     }
 
+    // Sampling has its own cursor and rate limit; do not tie its candidate to
+    // the random passive walk. Active-only discovery uses our actual ID.
+    if (!passive) {
+        spider_contacted_ips_.clear();
+        if (sample) spider_sample_walk(now);
+        if (last_active_walk_ && now - *last_active_walk_ < std::chrono::seconds(1)) return;
+        last_active_walk_ = now;
+    } else if (sample) {
+        spider_sample_walk(now);
+    }
+
     auto pick = [&] { return std::uniform_int_distribution<std::size_t>(0, spider_pool_.size() - 1)(gen); };
     NodeEntry target = spider_pool_[pick()];
     for (int i = 0; i < 10; ++i) {
@@ -657,23 +681,22 @@ void Node::spider_walk(TimePoint now, bool sample) {
         if (spider_visited_.find(cand.id) == spider_visited_.end()) { target = cand; break; }
     }
     spider_visited_.insert(target.id);
-    spider_contacted_ips_.insert(target.endpoint.ip);
+    if (passive) spider_contacted_ips_.insert(target.endpoint.ip);
 
     NodeId random_target;
     { std::uniform_int_distribution<int> b(0, 255); for (auto& x : random_target) x = static_cast<uint8_t>(b(gen)); }
 
     // find_node toward a random target, posing as a neighbour of the node we ask.
-    KrpcMessage q = KrpcProtocol::create_find_node_query("", neighbor_id(target.id), random_target);
+    KrpcMessage q = KrpcProtocol::create_find_node_query("", passive ? neighbor_id(target.id) : self_, random_target);
     auto obs = std::make_shared<CallbackObserver>(target.id, target.endpoint,
                    [this](const KrpcMessage& m, const Address& ep) { spider_absorb(m, ep); });
     rpc_.invoke(q, target.endpoint, obs, now);
 
-    // Keep the announce-based walk unchanged. Sample opportunistically with
-    // our real DHT ID, at most one extra query per five seconds globally.
-    if (!sample || !spider_mode_.load() || !target.endpoint.is_valid() ||
+}
+
+void Node::spider_sample_walk(TimePoint now) {
+    if (!spider_mode_.load() ||
         (last_sample_request_ && now - *last_sample_request_ < std::chrono::seconds(5))) return;
-    auto due = sample_not_before_.find(target.endpoint.ip);
-    if (due != sample_not_before_.end() && now < due->second) return;
     if (sample_not_before_.size() >= 4096) {
         for (auto it = sample_not_before_.begin(); it != sample_not_before_.end();) {
             if (it->second <= now) it = sample_not_before_.erase(it);
@@ -681,24 +704,69 @@ void Node::spider_walk(TimePoint now, bool sample) {
         }
         if (sample_not_before_.size() >= 4096) return;
     }
+
+    // Round-robin across the first eight bits of the keyspace, selecting an
+    // eligible contact in the nearest following prefix. This is a bounded
+    // frontier walk, not a claim of exhaustive coverage.
+    const NodeEntry* best = nullptr;
+    unsigned best_distance = 256;
+    for (const auto& candidate : spider_pool_) {
+        if (!candidate.endpoint.is_valid() || candidate.endpoint.ip.is_v6() != ipv6_) continue;
+        const auto due = sample_not_before_.find(candidate.endpoint.ip);
+        if (due != sample_not_before_.end() && now < due->second) continue;
+        const unsigned distance = (unsigned(candidate.id[0]) + 256 - sample_prefix_) % 256;
+        if (distance < best_distance) {
+            best = &candidate;
+            best_distance = distance;
+        }
+    }
+    if (!best) return;
+    const NodeEntry target = *best;
+    sample_prefix_ = (unsigned(target.id[0]) + 1) % 256;
     last_sample_request_ = now;
-    // Also back off on timeout/unsupported nodes, without holding an observer alive.
     sample_not_before_[target.endpoint.ip] = now + std::chrono::minutes(10);
-    auto sq = KrpcProtocol::create_find_node_query("", self_, random_target);
+    static thread_local std::mt19937 gen(std::random_device{}());
+    NodeId sample_target;
+    std::uniform_int_distribution<int> byte(0, 255);
+    for (auto& x : sample_target) x = static_cast<uint8_t>(byte(gen));
+    sample_target[0] = target.id[0];
+
+    auto sq = KrpcProtocol::create_find_node_query("", self_, sample_target);
     sq.query_type = KrpcQueryType::SampleInfohashes;
     sq.want = want();
     auto sample_obs = std::make_shared<CallbackObserver>(target.id, target.endpoint,
         [this](const KrpcMessage& m, const Address& ep) {
             if (!spider_mode_.load()) return;
             spider_absorb(m, ep);
-            if (m.sample_interval < 0) return; // legacy find_node-like reply
+            if (m.sample_interval < 0) return;
             sample_not_before_[ep.ip] = now_ + std::chrono::seconds((std::max)(300, m.sample_interval));
             LOG_INFO("dht", "BEP51: received " << m.samples.size() << " samples (node has " << m.sample_num << ")");
-            if (spider_announce_) for (const auto& hash : m.samples)
-                spider_announce_(hash, Address{});
+            for (const auto& hash : m.samples) {
+                if (spider_sample_) spider_sample_(hash, ep);
+                else if (spider_announce_) spider_announce_(hash, Address{});
+            }
         });
     if (rpc_.invoke(sq, target.endpoint, sample_obs, now))
         LOG_INFO("dht", "BEP51: request sent");
+}
+
+void Node::get_peers_from_node(const InfoHash& hash, const Address& source,
+                               FindPeers::PeersCallback on_peers, TimePoint now) {
+    if (!source.is_valid() || source.ip.is_v6() != ipv6_) return;
+    auto q = KrpcProtocol::create_get_peers_query("", self_, hash);
+    q.want = want();
+    auto obs = std::make_shared<CallbackObserver>(NodeId{}, source,
+        [this, hash, cb = std::move(on_peers)](const KrpcMessage& m, const Address& ep) {
+            if (spider_mode_.load()) spider_absorb(m, ep);
+            std::vector<Address> peers;
+            for (const auto& peer : m.peers) {
+                if (peer.is_valid() && peers.size() < 50) peers.push_back(peer);
+            }
+            LOG_INFO("dht", "BEP51 direct get_peers " << short_hex(hash) << " peers " << peers.size());
+            if (cb) cb(peers);
+        });
+    if (rpc_.invoke(q, source, obs, now))
+        LOG_INFO("dht", "BEP51 direct get_peers sent " << short_hex(hash));
 }
 
 #endif  // RATS_SEARCH_FEATURES

@@ -88,7 +88,11 @@ public:
     void set_spider_ignore(bool ignore) noexcept { spider_ignore_.store(ignore); }
     bool is_spider_ignoring() const noexcept { return spider_ignore_.load(); }
     void set_spider_announce_callback(SpiderAnnounceCallback cb) { spider_announce_ = std::move(cb); }
-    void spider_walk(TimePoint now, bool sample = false);
+    void set_spider_sample_callback(SpiderAnnounceCallback cb) { spider_sample_ = std::move(cb); }
+    void set_spider_get_peers_callback(SpiderAnnounceCallback cb) { spider_get_peers_ = std::move(cb); }
+    void spider_walk(TimePoint now, bool sample = false, bool passive = true);
+    void get_peers_from_node(const InfoHash& hash, const Address& source,
+                             FindPeers::PeersCallback on_peers, TimePoint now);
     void clear_spider_state();
     std::size_t spider_pool_size() const noexcept { return spider_pool_.size(); }
     std::size_t spider_visited_count() const noexcept { return spider_visited_.size(); }
@@ -178,7 +182,12 @@ private:
 
     std::atomic<bool>      spider_mode_{false};
     std::atomic<bool>      spider_ignore_{false};
-    SpiderAnnounceCallback spider_announce_;
+    SpiderAnnounceCallback spider_announce_, spider_sample_, spider_get_peers_;
+    void spider_sample_walk(TimePoint now);
+    unsigned sample_prefix_ = 0;
+    std::optional<TimePoint> last_active_walk_;
+    std::optional<TimePoint> get_peers_window_;
+    unsigned get_peers_delivered_ = 0;
     std::vector<NodeEntry>        spider_pool_;   // crawl frontier (kept apart from the routing table)
     std::unordered_set<NodeId, NodeIdHash> spider_visited_;
     std::unordered_set<IpAddress>          spider_contacted_ips_;

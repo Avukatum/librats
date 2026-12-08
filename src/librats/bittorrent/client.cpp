@@ -376,6 +376,22 @@ void Client::find_peers_via_dht(const InfoHash& info_hash,
     });
 }
 
+#ifdef RATS_SEARCH_FEATURES
+void Client::prioritize_dht_node(const InfoHash& hash, const Address& source) {
+    if (!dht_ || !dht_->is_running()) return;
+    dht_->get_peers_from_node(hash, source,
+        [this, guard = dht_guard_, hash](const std::vector<Address>& peers, const InfoHash&) {
+            std::lock_guard<std::mutex> lock(guard->mutex);
+            if (!guard->alive) return;
+            reactor_.post([this, hash, peers] {
+                auto it = torrents_.find(hash);
+                if (it == torrents_.end() || it->second->has_metadata()) return;
+                for (const auto& peer : peers) it->second->add_peer(peer.ip.to_string(), peer.port);
+            });
+        });
+}
+#endif
+
 void Client::announce_to_dht(const InfoHash& info_hash, std::uint16_t port,
                              std::function<void(const std::string&, std::uint16_t)> on_peer) {
     // Publish ourselves to the info-hash's DHT nodes so other clients' get_peers

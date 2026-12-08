@@ -696,3 +696,49 @@ TEST(DhtNode, Bep51SpiderSamplingRespectsIntervalAndKeepsWalk) {
     EXPECT_EQ(last(tp)->query_type, KrpcQueryType::FindNode);
 }
 #endif
+
+
+#ifdef RATS_SEARCH_FEATURES
+TEST(DhtNode, SpiderGetPeersIsSeparateFromAnnounce) {
+    RecordingTransport tp;
+    Node node(tp, nid(1), false);
+    const Address from("8.8.8.8", 6881);
+    const InfoHash hash = nid(0x55);
+    int observed = 0, announced = 0;
+    node.set_spider_mode(true);
+    node.set_spider_get_peers_callback([&](const InfoHash& h, const Address& ep) {
+        EXPECT_EQ(h, hash);
+        EXPECT_EQ(ep, from);
+        ++observed;
+    });
+    node.set_spider_announce_callback([&](const InfoHash&, const Address&) { ++announced; });
+    node.set_spider_ignore(true);
+    node.on_datagram(enc(KrpcProtocol::create_get_peers_query("aa", nid(9), hash)), from, at(1));
+    EXPECT_EQ(observed, 1);
+    EXPECT_EQ(announced, 0);
+    EXPECT_TRUE(tp.sent.empty());
+    node.set_spider_mode(false);
+    node.on_datagram(enc(KrpcProtocol::create_get_peers_query("bb", nid(9), hash)), from, at(2));
+    EXPECT_EQ(observed, 1);
+    EXPECT_FALSE(tp.sent.empty());
+}
+
+TEST(DhtNode, DirectGetPeersUsesRealIdAndReturnsOnlyPeerAddresses) {
+    RecordingTransport tp;
+    Node node(tp, nid(1), false);
+    const Address source("8.8.8.8", 6881), peer("9.9.9.9", 51413);
+    const InfoHash hash = nid(0x55);
+    std::vector<Address> peers;
+    node.get_peers_from_node(hash, source, [&](const std::vector<Address>& p) { peers = p; }, at(1));
+    ASSERT_EQ(tp.sent.size(), 1u);
+    EXPECT_EQ(tp.sent.front().first, source);
+    auto q = last(tp);
+    ASSERT_NE(q, nullptr);
+    EXPECT_EQ(q->query_type, KrpcQueryType::GetPeers);
+    EXPECT_EQ(q->sender_id, node.self());
+    EXPECT_EQ(q->info_hash, hash);
+    node.on_datagram(enc(KrpcProtocol::create_get_peers_response(q->transaction_id, nid(9), {peer}, "tok")), source, at(2));
+    ASSERT_EQ(peers.size(), 1u);
+    EXPECT_EQ(peers.front(), peer);
+}
+#endif
