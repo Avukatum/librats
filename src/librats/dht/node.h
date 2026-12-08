@@ -93,6 +93,9 @@ public:
     void spider_walk(TimePoint now, bool sample = false, bool passive = true);
     void get_peers_from_node(const InfoHash& hash, const Address& source,
                              FindPeers::PeersCallback on_peers, TimePoint now);
+    // Loop-thread only. Resizing does not reset walk history or sample backoff.
+    void set_spider_pool_capacity(std::size_t capacity);
+    std::size_t spider_pool_capacity() const noexcept { return spider_pool_capacity_; }
     void clear_spider_state();
     std::size_t spider_pool_size() const noexcept { return spider_pool_.size(); }
     std::size_t spider_visited_count() const noexcept { return spider_visited_.size(); }
@@ -196,7 +199,7 @@ private:
     TimePoint              last_spider_bootstrap_{};
     std::optional<TimePoint> last_sample_request_;
     std::map<IpAddress, TimePoint> sample_not_before_; // bounded per-IP backoff
-    static constexpr std::size_t kMaxSpiderNodes = 2000;
+    std::size_t spider_pool_capacity_ = 2000;
     static constexpr std::size_t kMaxSpiderVisited = 10000;
     static constexpr std::size_t kMaxSpiderContactedIps = 10000;
 #endif

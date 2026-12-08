@@ -521,6 +521,19 @@ bool DhtClient::get_peers_from_node(const InfoHash& hash, const Address& source,
     });
     return true;
 }
+bool DhtClient::set_spider_pool_capacity(size_t capacity) {
+    // Do not mutate the pool reentrantly from a DHT callback.
+    if (impl_->on_loop_thread()) return false;
+    const auto lock = impl_->lock_lifetime();
+    if (!impl_->running.load()) return false;
+    return impl_->on_loop([this, capacity] {
+        impl_->node->set_spider_pool_capacity(capacity);
+        LOG_INFO("dht", "Spider pool applied family=" << (impl_->ipv6 ? "IPv6" : "IPv4")
+                 << " capacity=" << impl_->node->spider_pool_capacity()
+                 << " occupancy=" << impl_->node->spider_pool_size());
+        return true;
+    });
+}
 size_t DhtClient::get_spider_pool_size() const {
     const auto lock = impl_->lock_lifetime();
     if (!impl_->running.load()) return 0;

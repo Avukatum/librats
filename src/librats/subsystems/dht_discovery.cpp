@@ -308,6 +308,17 @@ bool DhtDiscovery::is_own(const Address& address) const {
     return (own_seen_ && address.ip == *own_seen_) || (own_mapped_ && address.ip == *own_mapped_);
 }
 
+#ifdef RATS_SEARCH_FEATURES
+bool DhtDiscovery::set_spider_pool_capacity(size_t capacity) {
+    if (!is_running()) return false;
+    bool ok = true;
+    for_each_client([&](DhtClient& client) {
+        if (!client.set_spider_pool_capacity(capacity)) ok = false;
+    });
+    return ok;
+}
+#endif
+
 uint16_t DhtDiscovery::dht_port() const { return dht_ ? static_cast<uint16_t>(dht_->get_port()) : 0; }
 
 uint16_t DhtDiscovery::dht_port_v6() const { return dht6_ ? static_cast<uint16_t>(dht6_->get_port()) : 0; }

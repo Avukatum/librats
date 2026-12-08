@@ -742,3 +742,45 @@ TEST(DhtNode, DirectGetPeersUsesRealIdAndReturnsOnlyPeerAddresses) {
     EXPECT_EQ(peers.front(), peer);
 }
 #endif
+
+
+#ifdef RATS_SEARCH_FEATURES
+TEST(DhtNode, SpiderPoolCapacityResize) {
+    RecordingTransport tp;
+    Node node(tp, nid(0x01), false);
+    EXPECT_EQ(node.spider_pool_capacity(), 2000u);
+    node.set_spider_pool_capacity(0);
+    EXPECT_EQ(node.spider_pool_capacity(), 500u);
+    node.set_spider_pool_capacity(10001);
+    EXPECT_EQ(node.spider_pool_capacity(), 10000u);
+
+    node.set_spider_pool_capacity(1000);
+    node.set_spider_mode(true);
+    auto add = [&](unsigned i) {
+        NodeId id{};
+        id[0] = static_cast<uint8_t>(i >> 8);
+        id[1] = static_cast<uint8_t>(i);
+        const Address from("11." + std::to_string(i / 256) + "." +
+                           std::to_string(i % 256) + ".1", 5000);
+        node.on_datagram(enc(KrpcProtocol::create_ping_query("aa", id)), from, at(0));
+    };
+    for (unsigned i = 1; i <= 700; ++i) add(i);
+    ASSERT_EQ(node.spider_pool_size(), 700u);
+    node.set_spider_pool_capacity(2000);
+    EXPECT_EQ(node.spider_pool_size(), 700u);
+    node.set_spider_pool_capacity(500);
+    EXPECT_EQ(node.spider_pool_size(), 500u);
+    // A duplicate in the retained prefix must update rather than append.
+    node.set_spider_pool_capacity(1000);
+    add(1);
+    EXPECT_EQ(node.spider_pool_size(), 500u);
+    add(701);
+    EXPECT_EQ(node.spider_pool_size(), 501u);
+    node.set_spider_pool_capacity(500);
+    add(702);
+    EXPECT_EQ(node.spider_pool_size(), 500u);
+    node.clear_spider_state();
+    EXPECT_EQ(node.spider_pool_size(), 0u);
+    EXPECT_EQ(node.spider_pool_capacity(), 500u);
+}
+#endif

@@ -111,6 +111,8 @@ public:
     void set_spider_get_peers_callback(SpiderAnnounceCallback callback);
     void spider_walk(bool sample = false, bool passive = true);
     bool get_peers_from_node(const InfoHash& hash, const Address& source, PeerDiscoveryCallback callback);
+    // Synchronous acknowledgement; call from the owner/application thread.
+    bool set_spider_pool_capacity(size_t capacity);
     size_t get_spider_pool_size() const;
     size_t get_spider_visited_count() const;
     void clear_spider_state();

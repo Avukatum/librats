@@ -642,10 +642,18 @@ NodeId Node::neighbor_id(const NodeId& target) const {
     return out;
 }
 
+void Node::set_spider_pool_capacity(std::size_t capacity) {
+    spider_pool_capacity_ = std::clamp<std::size_t>(capacity, 500, 10000);
+    // Keep existing contacts on growth. On shrink, retain the first N without
+    // touching the routing table, visited/contacted sets or sample backoff.
+    if (spider_pool_.size() > spider_pool_capacity_)
+        spider_pool_.resize(spider_pool_capacity_);
+}
+
 void Node::add_spider_node(const NodeEntry& node) {
     for (auto& n : spider_pool_)
         if (n.id == node.id) { n.endpoint = node.endpoint; return; }
-    if (spider_pool_.size() < kMaxSpiderNodes) {
+    if (spider_pool_.size() < spider_pool_capacity_) {
         spider_pool_.push_back(node);
         return;
     }
@@ -675,8 +683,8 @@ void Node::spider_walk(TimePoint now, bool sample, bool passive) {
     if (spider_contacted_ips_.size() >= kMaxSpiderContactedIps) spider_contacted_ips_.clear();
 
     if (spider_pool_.empty()) {
-        for (const auto& n : table_.find_closest(self_, kMaxSpiderNodes, true)) {
-            if (spider_pool_.size() >= kMaxSpiderNodes) break;
+        for (const auto& n : table_.find_closest(self_, spider_pool_capacity_, true)) {
+            if (spider_pool_.size() >= spider_pool_capacity_) break;
             spider_pool_.push_back(n);
         }
         if (spider_pool_.empty()) {

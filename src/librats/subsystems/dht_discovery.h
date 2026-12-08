@@ -189,6 +189,11 @@ public:
     /// / after stop(). Borrow it during start() and drop it in stop() (see DhtService).
     DhtClient* dht_client() override { return dht_ ? dht_.get() : dht6_.get(); }
 
+    #ifdef RATS_SEARCH_FEATURES
+    // Owner-thread call, while the subsystem is running; configure each live family.
+    bool set_spider_pool_capacity(size_t capacity);
+    #endif
+
     uint16_t dht_port() const;       ///< IPv4 DHT UDP port (0 if not running)
     uint16_t dht_port_v6() const;    ///< IPv6 DHT UDP port (0 if not running)
     /// The first key's hash (the only one, unless keys were given).
