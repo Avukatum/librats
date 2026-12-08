@@ -56,7 +56,7 @@ void Torrent::start() {
 
     // Trackers come from the .torrent or the magnet link; announce to find peers
     // (which also seeds the metadata fetch for magnets).
-    if (!info_.all_trackers().empty()) {
+    if (!metadata_only_ && !info_.all_trackers().empty()) {
         trackers_ = std::make_unique<TrackerAnnouncer>(
             info_.all_trackers(), [this](std::function<void()> fn) { post(std::move(fn)); });
         announce_trackers(TrackerEvent::Started);
@@ -70,6 +70,8 @@ void Torrent::stop() {
     if (!running_) return;
     running_ = false;
     paused_  = false;
+    if (metadata_only_ && !has_metadata_ && on_metadata_failed_)
+        on_metadata_failed_("metadata cancelled");
     LOG_INFO("bt.torrent", short_hash(info_hash()) << " stopped (" << peers_.size() << " peers)");
     if (tick_timer_ != kInvalidTimerId) { reactor_.cancel(tick_timer_); tick_timer_ = kInvalidTimerId; }
     if (trackers_) {
@@ -189,10 +191,9 @@ void Torrent::add_peer(const std::string& ip, std::uint16_t port) {
 }
 
 std::function<void(const std::string&, std::uint16_t)> Torrent::dht_peer_sink() {
-    // Safe to capture `this` bare: the host re-resolves the torrent by info-hash on
-    // the reactor thread before invoking this, and removal happens only there, so a
-    // torrent that is still registered when the sink runs is still alive.
-    return [this](const std::string& ip, std::uint16_t port) {
+    // A replacement may have the same hash. Check this instance's token.
+    return [this, token = alive_](const std::string& ip, std::uint16_t port) {
+        if (!token->load(std::memory_order_acquire)) return;
         if (peer_list_.add(ip, port, PeerSource::Dht)) try_connect();
     };
 }
@@ -227,6 +228,7 @@ void Torrent::tick() {
     check_request_timeouts();  // free blocks stuck on stalled peers before anything else
 
     // Ask the DHT for fresh peers periodically (every ~30 s).
+    if (metadata_only_ && !has_metadata_) select_metadata_source();
     const bool direct_fallback = prefer_dht_node_ &&
         ((tick_count_ == 4 && !metadata_source_available_) || tick_count_ == 8);
     if ((!prefer_dht_node_ && tick_count_ % 30 == 1) ||
@@ -627,6 +629,7 @@ void Torrent::remove_peer(PeerConnection* pc) {
     recent_up_.erase(pc);
     peer_ext_.erase(pc);
     pex_last_tick_.erase(pc);
+    if (metadata_only_ && metadata_owner_ == pc) reset_metadata_assembly();
     refresh_metadata_source();
 }
 
@@ -658,7 +661,7 @@ void Torrent::send_extended_handshake(PeerConnection& pc) {
 void Torrent::refresh_metadata_source() {
     const bool available = running_ && !paused_ && !has_metadata_ && metadata_size_ > 0 &&
         std::any_of(peer_ext_.begin(), peer_ext_.end(), [this](const auto& e) {
-            return e.second.ut_metadata_id != 0 && e.second.metadata_size == metadata_size_;
+            return (!metadata_only_ || e.first == metadata_owner_) && e.second.ut_metadata_id != 0 && e.second.metadata_size == metadata_size_;
         });
     if (available == metadata_source_available_) return;
     metadata_source_available_ = available;
@@ -669,6 +672,12 @@ void Torrent::handle_ext_handshake(PeerConnection& pc, ByteView payload) {
     auto pe = ext::decode_handshake(payload);
     if (!pe) return;
     peer_ext_[&pc] = *pe;
+    if (metadata_only_ && !has_metadata_) {
+        if (metadata_owner_ == &pc && (pe->ut_metadata_id == 0 || pe->metadata_size != metadata_size_))
+            reject_metadata_source(pc);
+        select_metadata_source();
+        return;
+    }
     if (!has_metadata_ && pe->metadata_size > 0) {
         ensure_metadata_buffer(pe->metadata_size);
         refresh_metadata_source();
@@ -695,9 +704,38 @@ void Torrent::ensure_metadata_buffer(std::uint32_t total_size) {
     metadata_received_ = 0;
 }
 
+void Torrent::reset_metadata_assembly() {
+    metadata_owner_ = nullptr;
+    metadata_size_ = metadata_pieces_ = metadata_received_ = 0;
+    metadata_buf_.clear();
+    metadata_have_.clear();
+    refresh_metadata_source();
+}
+
+void Torrent::reject_metadata_source(PeerConnection& pc) {
+    rejected_metadata_sources_.insert(pc.remote_ip() + ":" + std::to_string(pc.remote_port()));
+    if (metadata_owner_ == &pc) reset_metadata_assembly();
+}
+
+void Torrent::select_metadata_source() {
+    if (!metadata_only_ || !running_ || paused_ || has_metadata_ || metadata_owner_ ||
+        metadata_verification_failures_ >= 3) return;
+    for (auto* pc : peers_) {
+        auto it = peer_ext_.find(pc);
+        if (it == peer_ext_.end() || !it->second.ut_metadata_id || !it->second.metadata_size ||
+            it->second.metadata_size > kMaxMetadataSize ||
+            rejected_metadata_sources_.count(pc->remote_ip() + ":" + std::to_string(pc->remote_port()))) continue;
+        metadata_owner_ = pc;
+        ensure_metadata_buffer(it->second.metadata_size);
+        refresh_metadata_source();
+        request_metadata(*pc);
+        return;
+    }
+}
+
 void Torrent::request_metadata(PeerConnection& pc) {
     if (has_metadata_ || metadata_pieces_ == 0 ||
-        (metadata_only_ && metadata_verification_failures_ >= 3)) return;
+        (metadata_only_ && (metadata_owner_ != &pc || metadata_verification_failures_ >= 3))) return;
     auto it = peer_ext_.find(&pc);
     if (it == peer_ext_.end() || it->second.ut_metadata_id == 0 ||
         it->second.metadata_size != metadata_size_) return;
@@ -729,6 +767,7 @@ void Torrent::handle_ut_metadata(PeerConnection& pc, ByteView payload) {
         }
         pc.send_extended(id, ByteView(ext::encode_metadata_reject(msg->piece)));
     } else if (msg->type == ext::MetadataType::Data) {
+        if (metadata_only_ && metadata_owner_ != &pc) return;
         const auto it = peer_ext_.find(&pc);
         if (it != peer_ext_.end() && it->second.ut_metadata_id != 0 &&
             it->second.metadata_size == msg->total_size)
@@ -737,6 +776,10 @@ void Torrent::handle_ut_metadata(PeerConnection& pc, ByteView payload) {
         // A rejecting source is not a reason to suppress ordinary peer discovery.
         const auto it = peer_ext_.find(&pc);
         if (it != peer_ext_.end()) it->second.metadata_size = 0;
+        if (metadata_only_ && metadata_owner_ == &pc) {
+            reject_metadata_source(pc);
+            select_metadata_source();
+        }
         refresh_metadata_source();
     }
     // Reject: leave the piece unmarked so it can be re-requested from another peer.
@@ -767,11 +810,17 @@ void Torrent::try_complete_metadata() {
         if (!metadata_only_) promote_to_downloading();
     } else {
         ++metadata_verification_failures_;
+        if (metadata_only_ && metadata_owner_) reject_metadata_source(*metadata_owner_);
         std::fill(metadata_have_.begin(), metadata_have_.end(), false);
         metadata_received_ = 0;
         if (metadata_only_ && metadata_verification_failures_ >= 3) {
             LOG_WARN("bt.meta", short_hash(info_hash()) << " metadata verification retry limit");
             if (on_metadata_failed_) on_metadata_failed_("metadata verification retry limit");
+            return;
+        }
+        if (metadata_only_) {
+            LOG_WARN("bt.meta", short_hash(info_hash()) << " metadata verification failed, switching source");
+            select_metadata_source();
             return;
         }
         LOG_WARN("bt.meta", short_hash(info_hash()) << " metadata verification failed, re-requesting");

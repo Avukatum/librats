@@ -129,6 +129,7 @@ public:
     /// Add a magnet link — the torrent starts metadata-less and fetches its info
     /// dict from peers (BEP 9) before downloading.
     Torrent* add_magnet(const std::string& magnet_uri, const std::string& save_path = "");
+    Torrent* add_metadata_magnet(const std::string& magnet_uri, bool prefer_dht_node);
     /// Like add_magnet, but first loads any resume file saved next to @p save_path
     /// (see Torrent::try_load_resume_data) so a previously-downloaded torrent
     /// resumes its pieces — and, if the resume file embeds the info dict, skips the
@@ -247,7 +248,7 @@ private:
     // Unsynchronised implementations — only ever run on the reactor thread (either
     // directly in the single-threaded/test path or via run_on_reactor()).
     Torrent* add_torrent_impl(const TorrentInfo& info, const std::string& save_path);
-    Torrent* add_magnet_impl(const std::string& magnet_uri, const std::string& save_path, bool resume);
+    Torrent* add_magnet_impl(const std::string& magnet_uri, const std::string& save_path, bool resume, bool metadata_only = false, bool prefer_dht_node = false);
     Torrent* add_torrent_with_resume_impl(const TorrentInfo& info, const ResumeData& resume,
                                           const std::string& save_path);
     void     remove_torrent_impl(const InfoHash& info_hash);

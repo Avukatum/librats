@@ -379,11 +379,16 @@ void Client::find_peers_via_dht(const InfoHash& info_hash,
 #ifdef RATS_SEARCH_FEATURES
 void Client::prioritize_dht_node(const InfoHash& hash, const Address& source) {
     if (!dht_ || !dht_->is_running()) return;
+    auto* torrent = get_torrent(hash);
+    if (!torrent || !torrent->is_metadata_only()) return;
+    auto token = torrent->lifetime_token();
     dht_->get_peers_from_node(hash, source,
-        [this, guard = dht_guard_, hash](const std::vector<Address>& peers, const InfoHash&) {
+        [this, guard = dht_guard_, hash, token](const std::vector<Address>& peers, const InfoHash&) {
             std::lock_guard<std::mutex> lock(guard->mutex);
             if (!guard->alive) return;
-            reactor_.post([this, hash, peers] {
+            reactor_.post([this, hash, peers, token] {
+                auto alive = token.lock();
+                if (!alive || !alive->load(std::memory_order_acquire)) return;
                 auto it = torrents_.find(hash);
                 if (it == torrents_.end() || it->second->has_metadata()) return;
                 for (const auto& peer : peers) it->second->add_peer(peer.ip.to_string(), peer.port);
@@ -423,7 +428,10 @@ Torrent* Client::add_torrent_impl(const TorrentInfo& info, const std::string& sa
         return nullptr;
     }
     const InfoHash ih = info.info_hash();
-    if (torrents_.count(ih)) return torrents_[ih].get();
+    if (auto* existing = get_torrent(ih)) {
+        if (!existing->is_metadata_only()) return existing;
+        remove_torrent_impl(ih);
+    }
 
     const std::string path = save_path.empty() ? config_.download_path : save_path;
     auto t = std::make_unique<Torrent>(reactor_, *this, info, path);
@@ -442,19 +450,29 @@ Torrent* Client::add_magnet_resumed(const std::string& magnet_uri, const std::st
     return run_on_reactor([&] { return add_magnet_impl(magnet_uri, save_path, /*resume=*/true); });
 }
 
-Torrent* Client::add_magnet_impl(const std::string& magnet_uri, const std::string& save_path, bool resume) {
+Torrent* Client::add_metadata_magnet(const std::string& magnet_uri, bool prefer_dht_node) {
+    return run_on_reactor([&] { return add_magnet_impl(magnet_uri, "", false, true, prefer_dht_node); });
+}
+
+Torrent* Client::add_magnet_impl(const std::string& magnet_uri, const std::string& save_path, bool resume,
+                                bool metadata_only, bool prefer_dht_node) {
     auto info = TorrentInfo::from_magnet(magnet_uri);
     if (!info || !info->is_valid()) {
         LOG_WARN("bt.client", "rejected invalid magnet uri");
         return nullptr;
     }
     const InfoHash ih = info->info_hash();
-    if (torrents_.count(ih)) return torrents_[ih].get();
+    if (auto* existing = get_torrent(ih)) {
+        if (metadata_only) return nullptr;
+        if (!existing->is_metadata_only()) return existing;
+        remove_torrent_impl(ih);
+    }
 
     const std::string path = save_path.empty() ? config_.download_path : save_path;
     auto t = std::make_unique<Torrent>(reactor_, *this, *info, path);
     Torrent* raw = t.get();
     torrents_.emplace(ih, std::move(t));
+    if (metadata_only) raw->set_metadata_only(prefer_dht_node);
     // Resume must be applied before start(); it completes the metadata + trusted have
     // set if a resume file exists next to the download.
     if (resume && raw->try_load_resume_data())
@@ -473,7 +491,10 @@ Torrent* Client::add_torrent_with_resume_impl(const TorrentInfo& info, const Res
                                               const std::string& save_path) {
     if (!info.is_valid()) return nullptr;
     const InfoHash ih = info.info_hash();
-    if (torrents_.count(ih)) return torrents_[ih].get();
+    if (auto* existing = get_torrent(ih)) {
+        if (!existing->is_metadata_only()) return existing;
+        remove_torrent_impl(ih);
+    }
 
     const std::string path = save_path.empty() ? config_.download_path : save_path;
     auto t = std::make_unique<Torrent>(reactor_, *this, info, path);

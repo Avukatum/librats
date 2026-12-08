@@ -162,7 +162,7 @@ void Bittorrent::fetch_metadata_impl(const std::string& info_hash_hex, const std
         bool                    success = false;
         bittorrent::TorrentInfo info;
         std::string error = "metadata timeout";
-        bool owned = false; // reactor thread only
+        std::weak_ptr<std::atomic<bool>> owner; // reactor thread only
     };
     auto state = std::make_shared<State>();
 
@@ -195,15 +195,14 @@ void Bittorrent::fetch_metadata_impl(const std::string& info_hash_hex, const std
             meta_cv_.notify_all();
             return;
         }
-        bittorrent::Torrent* t = client_->add_magnet(magnet);
+        bittorrent::Torrent* t = client_->add_metadata_magnet(magnet, source.is_valid());
         if (!t) {
             std::lock_guard<std::mutex> lk(meta_mutex_);
             state->done = true;
             meta_cv_.notify_all();
             return;
         }
-        state->owned = true;
-        t->set_metadata_only(source.is_valid());
+        state->owner = t->lifetime_token();
         t->set_metadata_failure_callback([this, state](const std::string& error) {
             std::lock_guard<std::mutex> lk(meta_mutex_);
             if (state->done) return;
@@ -242,8 +241,9 @@ void Bittorrent::fetch_metadata_impl(const std::string& info_hash_hex, const std
         // Drop the temporary torrent on the reactor thread. client_ is alive:
         // stop() waits on meta_drain_cv_ until meta_inflight_ hits 0.
         if (client_) client_->reactor().post([this, ih, state, success] {
-            if (!state->owned) return;
-            if (auto* t = client_->get_torrent(ih)) {
+            auto owned = state->owner.lock();
+            if (!owned || !owned->load(std::memory_order_acquire)) return;
+            if (auto* t = client_->get_torrent(ih); t && t->is_metadata_only()) {
                 if (!success) LOG_INFO("bt.meta", bittorrent::to_hex(ih) << " metadata ended at " << t->metadata_stage());
                 client_->remove_torrent(ih);
             }

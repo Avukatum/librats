@@ -128,6 +128,8 @@ public:
         metadata_only_ = true;
         prefer_dht_node_ = prefer_dht_node;
     }
+    bool is_metadata_only() const noexcept { return metadata_only_; }
+    std::weak_ptr<std::atomic<bool>> lifetime_token() const noexcept { return alive_; }
     void set_metadata_failure_callback(std::function<void(const std::string&)> cb) {
         on_metadata_failed_ = std::move(cb);
     }
@@ -279,6 +281,11 @@ private:
     int                                                               progress_logged_ = -1;      ///< last download %-decile logged at INFO (avoids per-piece spam)
 
     // ut_metadata (BEP 9) assembly state, used while we lack metadata.
+    PeerConnection* metadata_owner_ = nullptr;
+    std::unordered_set<std::string> rejected_metadata_sources_;
+    void select_metadata_source();
+    void reset_metadata_assembly();
+    void reject_metadata_source(PeerConnection& pc);
     bool metadata_only_ = false;
     bool prefer_dht_node_ = false;
     unsigned metadata_verification_failures_ = 0;
