@@ -30,7 +30,16 @@ Torrent::~Torrent() {
             << " firstSourceMs=" << first_source_ms_ << " firstPieceMs=" << first_piece_ms_
             << " firstVerifyMs=" << first_verify_ms_ << " completedMs=" << completed_ms_
             << " verificationUs=" << verification_us_ << " verificationAttempts=" << verification_attempts_
-            << " lastStage=" << metadata_stage());
+            << " lastStage=" << metadata_stage()
+            << " maxStage=" << (completed_ms_ >= 0 ? "complete" :
+                first_verify_ms_ >= 0 ? "verification" :
+                first_piece_ms_ >= 0 ? "partial metadata" :
+                first_source_ms_ >= 0 ? "metadata source" :
+                first_extended_ms_ >= 0 ? "extended handshake" :
+                first_handshake_ms_ >= 0 ? "peer handshake" :
+                first_tcp_ms_ >= 0 ? "TCP connected" :
+                first_dial_ms_ >= 0 ? "connection attempted" :
+                first_peer_ms_ >= 0 ? "peer discovered" : "peer discovery"));
     }
     alive_->store(false, std::memory_order_release);
     stop();
