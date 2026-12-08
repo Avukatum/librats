@@ -667,11 +667,11 @@ void Node::spider_walk(TimePoint now, bool sample, bool passive) {
     // the random passive walk. Active-only discovery uses our actual ID.
     if (!passive) {
         spider_contacted_ips_.clear();
-        if (sample) spider_sample_walk(now);
-        if (last_active_walk_ && now - *last_active_walk_ < std::chrono::seconds(1)) return;
+        if (last_active_walk_ && now - *last_active_walk_ < std::chrono::seconds(1)) {
+            if (sample) spider_sample_walk(now);
+            return;
+        }
         last_active_walk_ = now;
-    } else if (sample) {
-        spider_sample_walk(now);
     }
 
     auto pick = [&] { return std::uniform_int_distribution<std::size_t>(0, spider_pool_.size() - 1)(gen); };
@@ -691,7 +691,7 @@ void Node::spider_walk(TimePoint now, bool sample, bool passive) {
     auto obs = std::make_shared<CallbackObserver>(target.id, target.endpoint,
                    [this](const KrpcMessage& m, const Address& ep) { spider_absorb(m, ep); });
     rpc_.invoke(q, target.endpoint, obs, now);
-
+    if (sample) spider_sample_walk(now);
 }
 
 void Node::spider_sample_walk(TimePoint now) {

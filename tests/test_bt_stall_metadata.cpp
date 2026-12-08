@@ -207,3 +207,27 @@ TEST(BtStall, HugeMetadataSizeIsRejected) {
     leecher.stop();
     std::filesystem::remove_all(dir, ec);
 }
+
+TEST(BtStall, UserMagnetReplacesTemporaryIndexerTorrent) {
+    const std::string dir = (std::filesystem::path(::testing::TempDir()) / "librats_bt_meta_replace").string();
+    auto info = TorrentInfo::from_info_dict(build_info(make_data(16384), 16384), InfoHash{});
+    ASSERT_TRUE(info);
+    const std::string magnet = "magnet:?xt=urn:btih:" + to_hex(info->info_hash());
+    Client c(Client::Config{0, dir, "-LR0002-"});
+    c.open();
+    auto* temporary = c.add_metadata_magnet(magnet, false);
+    ASSERT_TRUE(temporary);
+    EXPECT_TRUE(temporary->is_metadata_only());
+    auto token = temporary->lifetime_token();
+    bool cancelled = false;
+    temporary->set_metadata_failure_callback([&](const std::string&) { cancelled = true; });
+    auto* download = c.add_magnet(magnet, dir);
+    ASSERT_TRUE(download);
+    EXPECT_FALSE(download->is_metadata_only());
+    EXPECT_TRUE(cancelled);
+    auto old = token.lock();
+    EXPECT_TRUE(!old || !old->load());
+    EXPECT_EQ(c.num_torrents(), 1u);
+    EXPECT_EQ(c.get_torrent(info->info_hash()), download);
+    c.stop();
+}
