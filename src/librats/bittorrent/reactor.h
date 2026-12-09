@@ -69,6 +69,9 @@ public:
 
     TimerId schedule(std::chrono::milliseconds delay, TimerCallback cb);
     void    cancel(TimerId id);
+    std::size_t diagnostic_handlers() const noexcept { return handlers_.size(); }
+    std::size_t diagnostic_timer_heap() const noexcept { return timers_.diagnostic_heap_size(); }
+    std::size_t diagnostic_timer_tombstones() const noexcept { return timers_.diagnostic_tombstones(); }
 
 private:
     void dispatch_io();

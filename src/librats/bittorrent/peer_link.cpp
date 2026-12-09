@@ -119,6 +119,10 @@ void UtpPeerLink::close() {
     manager_.release(*s);
 }
 
+void UtpPeerLink::on_utp_connected() {
+    if (obs_ != nullptr) obs_->on_link_connected();
+}
+
 void UtpPeerLink::on_utp_readable() {
     if (obs_ != nullptr) obs_->on_link_readable();
 }

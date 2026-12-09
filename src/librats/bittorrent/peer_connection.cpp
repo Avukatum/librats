@@ -91,7 +91,35 @@ PeerConnection::PeerConnection(Reactor& reactor, std::unique_ptr<PeerLink> link,
       // first bytes before we can interpret any of them.
     , detecting_(enc_policy != EncPolicy::Disabled && bool(skey_)) {}
 
+void PeerConnection::attach_diagnostics(ConnectionDiagnostics& counters, bool transport_connected) noexcept {
+    diagnostics_ = &counters;
+    ++diagnostics_->created;
+    diagnostic_transport_up_ = transport_connected;
+    if (transport_connected) ++diagnostics_->connected;
+}
+
+void PeerConnection::on_link_connected() {
+    if (!diagnostics_ || diagnostic_transport_up_ || closed_) return;
+    diagnostic_transport_up_ = true;
+    ++diagnostics_->connected;
+    diagnostics_->connect_ok.add(ConnectionDiagnostics::Clock::now() - created_);
+}
+
+void PeerConnection::note_extended_diagnostic() noexcept {
+    if (diagnostics_ && !diagnostic_extended_) { diagnostic_extended_ = true; ++diagnostics_->extended; }
+}
+void PeerConnection::note_metadata_source_diagnostic() noexcept {
+    if (diagnostics_ && !diagnostic_source_) { diagnostic_source_ = true; ++diagnostics_->metadata_source; }
+}
+void PeerConnection::note_metadata_success_diagnostic() noexcept {
+    if (diagnostics_ && !diagnostic_success_) { diagnostic_success_ = true; ++diagnostics_->metadata_success; }
+}
+
 PeerConnection::~PeerConnection() {
+    if (diagnostics_) {
+        ++diagnostics_->freed;
+        if (!closed_) ++diagnostics_->freed_without_close;
+    }
     // Cancel the tick before we die so its captured `this` can never fire on freed
     // memory. Same reactor thread owns both the timer and this destructor.
     if (tick_timer_ != kInvalidTimerId) { reactor_.cancel(tick_timer_); tick_timer_ = kInvalidTimerId; }
@@ -155,6 +183,10 @@ void PeerConnection::send_handshake() {
 void PeerConnection::close(const std::string& reason) {
     if (closed_) return;
     closed_ = true;
+    if (diagnostics_) {
+        diagnostics_->record_close(reason, diagnostic_transport_up_, handshake_received_);
+        if (!diagnostic_transport_up_) diagnostics_->connect_fail.add(ConnectionDiagnostics::Clock::now() - created_);
+    }
     // Single choke point for every teardown path (protocol error, timeout, slow
     // consumer, remote close, torrent stop): one greppable line per disconnect.
     LOG_DEBUG("bt.peer", remote_ip_ << ':' << remote_port_ << " disconnect: " << reason);
@@ -378,6 +410,10 @@ bool PeerConnection::parse_handshake() {
     std::memcpy(peer_id_.data(), d + 48, 20);
     rx_.consume(kHandshakeSize);
     handshake_received_ = true;
+    if (diagnostics_) {
+        ++diagnostics_->handshake;
+        diagnostics_->handshake_latency.add(ConnectionDiagnostics::Clock::now() - created_);
+    }
 
     // An incoming connection now knows which torrent it is for and replies.
     if (!outgoing_ && !handshake_sent_) send_handshake();

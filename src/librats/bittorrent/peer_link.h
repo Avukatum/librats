@@ -58,6 +58,7 @@ public:
     /// inside one — so a link must not touch its own state after calling out.
     struct Observer {
         virtual ~Observer() = default;
+        virtual void on_link_connected() {}
         virtual void on_link_readable() = 0;
         virtual void on_link_writable() = 0;
         virtual void on_link_error(const std::string& reason) = 0;
@@ -132,6 +133,7 @@ public:
 
 private:
     // ---- utp::Stream::Observer ----
+    void on_utp_connected() override;
     void on_utp_readable() override;
     void on_utp_writable() override;
     void on_utp_error(const std::string& why) override;

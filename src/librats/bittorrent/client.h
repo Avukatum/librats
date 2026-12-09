@@ -226,6 +226,7 @@ private:
                           InfoHash& out) const;
     void schedule_reap();
     void reap_closed();
+    void report_connection_diagnostics(const char* phase);
     void sample_rates();  ///< recompute down_rate_/up_rate_ from per-torrent byte counters
 
     // Run @p f on the reactor thread and return its result. Executed inline when
@@ -282,13 +283,24 @@ private:
     std::shared_ptr<DhtCallbackGuard> dht_guard_ = std::make_shared<DhtCallbackGuard>();
 
     std::map<InfoHash, std::unique_ptr<Torrent>>      torrents_;
+    // TCP metadata/download/inbound, then uTP metadata/download/inbound.
+    std::array<ConnectionDiagnostics,6> connection_diagnostics_{};
+    std::uint64_t outgoing_cap_rejected_ = 0, inbound_tcp_rejected_ = 0,
+                  inbound_utp_rejected_ = 0, outgoing_transport_disabled_ = 0;
+    ConnectionDiagnostics::Clock::time_point last_connection_report_{};
+    ConnectionDiagnostics::Latency reap_lateness_;
     std::vector<std::unique_ptr<PeerConnection>>      connections_;
     /// Outbound sockets still waiting for connect() to complete, each mapped to the
     /// timer that abandons it at Config::connect_timeout. Tracked so a mid-connect
     /// stop() can close them, so the completion looks the torrent up by info-hash
     /// rather than holding a raw Torrent* that may have been removed, and so the
     /// deadline and the completion can each tell whether the other got there first.
-    std::unordered_map<socket_t, TimerId>             pending_connects_;
+    struct PendingConnect {
+        TimerId deadline;
+        ConnectionDiagnostics::Clock::time_point started;
+        unsigned group;
+    };
+    std::unordered_map<socket_t, PendingConnect> pending_connects_;
 
     // Rate sampling (updated on the reactor thread once per second).
     std::atomic<std::uint64_t>            down_rate_{0};

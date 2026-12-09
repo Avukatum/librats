@@ -710,6 +710,7 @@ void Torrent::refresh_metadata_source() {
 void Torrent::handle_ext_handshake(PeerConnection& pc, ByteView payload) {
     auto pe = ext::decode_handshake(payload);
     if (!pe) return;
+    pc.note_extended_diagnostic();
     mark_metadata_milestone(first_extended_ms_);
     peer_ext_[&pc] = *pe;
     if (metadata_only_ && !has_metadata_) {
@@ -766,6 +767,7 @@ void Torrent::select_metadata_source() {
             it->second.metadata_size > kMaxMetadataSize ||
             rejected_metadata_sources_.count(pc->remote_ip() + ":" + std::to_string(pc->remote_port()))) continue;
         metadata_owner_ = pc;
+        pc->note_metadata_source_diagnostic();
         mark_metadata_milestone(first_source_ms_);
         ensure_metadata_buffer(it->second.metadata_size);
         refresh_metadata_source();
@@ -853,6 +855,7 @@ void Torrent::try_complete_metadata() {
     }
     if (valid) {
         mark_metadata_milestone(completed_ms_);
+        if (metadata_only_ && metadata_owner_) metadata_owner_->note_metadata_success_diagnostic();
         has_metadata_ = true;
         refresh_metadata_source();
         LOG_INFO("bt.meta", short_hash(info_hash()) << " ✓ metadata resolved: \"" << info_.name()

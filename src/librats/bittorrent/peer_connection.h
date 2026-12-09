@@ -28,6 +28,7 @@
 #include "librats/bittorrent/bitfield.h"
 #include "librats/bittorrent/mse.h"
 #include "librats/bittorrent/peer_link.h"
+#include "librats/bittorrent/connection_diagnostics.h"
 #include "librats/bittorrent/reactor.h"
 #include "librats/bittorrent/types.h"
 #include "librats/core/bytes.h"
@@ -152,6 +153,15 @@ public:
     const std::string& remote_ip()   const noexcept { return remote_ip_; }
     std::uint16_t      remote_port()  const noexcept { return remote_port_; }
 
+    // Client-owned diagnostics, attached before start(), never changes wire policy.
+    void attach_diagnostics(ConnectionDiagnostics& counters, bool transport_connected) noexcept;
+    const ConnectionDiagnostics* diagnostics() const noexcept { return diagnostics_; }
+    bool diagnostic_transport_up() const noexcept { return diagnostic_transport_up_; }
+    ConnectionDiagnostics::Clock::time_point diagnostic_created() const noexcept { return created_; }
+    void note_extended_diagnostic() noexcept;
+    void note_metadata_source_diagnostic() noexcept;
+    void note_metadata_success_diagnostic() noexcept;
+
     // ---- send ----
     void send_keepalive();
     void send_choke();
@@ -170,6 +180,7 @@ public:
 
 private:
     // ---- PeerLink::Observer ----
+    void on_link_connected() override;
     void on_link_readable() override;
     void on_link_writable() override;
     void on_link_error(const std::string& reason) override;
@@ -265,6 +276,9 @@ private:
     std::chrono::steady_clock::time_point last_recv_{};  ///< last byte received — idle deadline
     std::chrono::steady_clock::time_point last_sent_{};  ///< last byte sent — keep-alive timer
 
+    ConnectionDiagnostics* diagnostics_ = nullptr;
+    bool diagnostic_transport_up_ = false, diagnostic_extended_ = false,
+         diagnostic_source_ = false, diagnostic_success_ = false;
     bool          started_           = false;
     bool          handshake_sent_    = false;
     bool          handshake_received_= false;

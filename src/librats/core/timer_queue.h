@@ -85,6 +85,8 @@ public:
     }
 
     bool empty() const { return heap_.empty(); }
+    std::size_t diagnostic_heap_size() const noexcept { return heap_.size(); }
+    std::size_t diagnostic_tombstones() const noexcept { return cancelled_.size(); }
 
 private:
     struct Entry {
