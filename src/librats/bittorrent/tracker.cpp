@@ -115,17 +115,20 @@ std::vector<Address> parse_dict_peers(const librats::BencodeValue& list) {
 // of blocking for the whole timeout against an unresponsive tracker. Returns the
 // datagram, or empty on timeout / cancellation.
 Bytes receive_udp_sliced(socket_t sock, std::size_t maxlen, Address& sender, int total_timeout_ms,
-                         const TrackerCancelPredicate& cancelled) {
+                         const TrackerCancelPredicate& cancelled, bool* receive_error = nullptr) {
+    if (receive_error) *receive_error = false;
     if (!cancelled) {
         // No cancellation wanted — one plain blocking wait (fast path).
-        return receive_udp_data(sock, maxlen, sender, total_timeout_ms);
+        return receive_udp_data(sock, maxlen, sender, total_timeout_ms, RATS_INVALID_SOCKET, receive_error);
     }
     constexpr int kSliceMs = 200;
     int elapsed = 0;
     while (elapsed < total_timeout_ms) {
         if (cancelled()) return {};
         const int slice = (std::min)(kSliceMs, total_timeout_ms - elapsed);
-        Bytes data = receive_udp_data(sock, maxlen, sender, slice);
+        bool hard_error = false;
+        Bytes data = receive_udp_data(sock, maxlen, sender, slice, RATS_INVALID_SOCKET, &hard_error);
+        if (receive_error && hard_error) *receive_error = true;
         if (!data.empty()) return data;
         elapsed += slice;
     }
@@ -135,7 +138,7 @@ Bytes receive_udp_sliced(socket_t sock, std::size_t maxlen, Address& sender, int
 TrackerResponse announce_http(const std::string& url, const TrackerRequest& req, int timeout_ms,
                               const TrackerCancelPredicate& cancelled) {
     TrackerResponse out;
-    if (cancelled && cancelled()) { out.failure_reason = "cancelled"; return out; }
+    if (cancelled && cancelled()) { out.failure_reason = "cancelled"; out.failure = TrackerFailure::Cancelled; return out; }
 
     http::Options opt;
     opt.connect_timeout_ms = timeout_ms;
@@ -164,34 +167,46 @@ TrackerResponse announce_http(const std::string& url, const TrackerRequest& req,
 TrackerResponse announce_udp(const std::string& url, const TrackerRequest& req, int timeout_ms,
                              const TrackerCancelPredicate& cancelled) {
     TrackerResponse out;
-    if (cancelled && cancelled()) { out.failure_reason = "cancelled"; return out; }
+    if (cancelled && cancelled()) { out.failure_reason = "cancelled"; out.failure = TrackerFailure::Cancelled; return out; }
 
     // Parse udp://host:port[/...]
     std::string rest = url.substr(6);
     if (const std::size_t slash = rest.find('/'); slash != std::string::npos) rest = rest.substr(0, slash);
     const std::size_t colon = rest.find(':');
-    if (colon == std::string::npos) { out.failure_reason = "bad udp url"; return out; }
+    if (colon == std::string::npos) { out.failure_reason = "bad udp url"; out.failure = TrackerFailure::Configuration; return out; }
     const std::string host = rest.substr(0, colon);
     const std::uint16_t port = parse_port(rest.substr(colon + 1));
-    if (port == 0) { out.failure_reason = "bad udp port"; return out; }
+    if (port == 0) { out.failure_reason = "bad udp port"; out.failure = TrackerFailure::Configuration; return out; }
 
     socket_t sock = create_udp_socket(0, "", AddressFamily::IPv4);
-    if (!is_valid_socket(sock)) { out.failure_reason = "socket"; return out; }
+    if (!is_valid_socket(sock)) { out.failure_reason = "socket"; out.failure = TrackerFailure::LocalSocket; return out; }
     struct Closer { socket_t s; ~Closer() { if (is_valid_socket(s)) close_socket(s); } } closer{sock};
 
+    UdpSendFailure send_failure = UdpSendFailure::None;
+    auto classify_send = [&] {
+        if (cancelled && cancelled()) return TrackerFailure::Cancelled;
+        if (send_failure == UdpSendFailure::Resolve) return TrackerFailure::Resolve;
+        if (send_failure == UdpSendFailure::Address) return TrackerFailure::Configuration;
+        return TrackerFailure::Send;
+    };
     // 1) connect
     const std::uint32_t tid1 = random_u32();
     Bytes creq(16);
     write_u64_be(creq.data(), std::uint64_t(kUdpMagic));
     write_u32_be(creq.data() + 8, kActionConnect);
     write_u32_be(creq.data() + 12, tid1);
-    if (send_udp_data(sock, creq, host, port, AddressFamily::IPv4) <= 0) { out.failure_reason = "send"; return out; }
+    if (send_udp_data(sock, creq, host, port, AddressFamily::IPv4, &send_failure) <= 0) { out.failure_reason = "send"; out.failure = classify_send(); return out; }
 
     Address sender;
-    Bytes cresp = receive_udp_sliced(sock, 2048, sender, timeout_ms, cancelled);
+    bool receive_error = false;
+    Bytes cresp = receive_udp_sliced(sock, 2048, sender, timeout_ms, cancelled, &receive_error);
     if (cresp.size() < 16 || read_u32_be(cresp.data()) != kActionConnect ||
         read_u32_be(cresp.data() + 4) != tid1) {
         out.failure_reason = (cancelled && cancelled()) ? "cancelled" : "connect failed";
+        out.failure = out.failure_reason == "cancelled" ? TrackerFailure::Cancelled :
+            cresp.empty() ? (receive_error ? TrackerFailure::Receive : TrackerFailure::ConnectNoDatagram) :
+            cresp.size()>=8 && read_u32_be(cresp.data())==kActionError && read_u32_be(cresp.data()+4)==tid1 ?
+                TrackerFailure::Refused : TrackerFailure::ConnectProtocol;
         return out;
     }
     const std::uint64_t conn_id = read_u64_be(cresp.data() + 8);
@@ -212,20 +227,24 @@ TrackerResponse announce_udp(const std::string& url, const TrackerRequest& req, 
     write_u32_be(areq.data() + 88, random_u32());            // key
     write_u32_be(areq.data() + 92, std::uint32_t(req.numwant));
     write_u16_be(areq.data() + 96, req.port);
-    if (send_udp_data(sock, areq, host, port, AddressFamily::IPv4) <= 0) { out.failure_reason = "send"; return out; }
+    if (send_udp_data(sock, areq, host, port, AddressFamily::IPv4, &send_failure) <= 0) { out.failure_reason = "send"; out.failure = classify_send(); return out; }
 
-    Bytes resp = receive_udp_sliced(sock, 2048, sender, timeout_ms, cancelled);
+    Bytes resp = receive_udp_sliced(sock, 2048, sender, timeout_ms, cancelled, &receive_error);
     if (resp.size() < 8) {
         out.failure_reason = (cancelled && cancelled()) ? "cancelled" : "no response";
+        out.failure = out.failure_reason=="cancelled" ? TrackerFailure::Cancelled :
+            resp.empty() ? (receive_error ? TrackerFailure::Receive : TrackerFailure::AnnounceNoDatagram) : TrackerFailure::AnnounceProtocol;
         return out;
     }
     const std::uint32_t action = read_u32_be(resp.data());
     if (action == kActionError) {
         out.failure_reason.assign(resp.begin() + 8, resp.end());
+        out.failure = read_u32_be(resp.data()+4)==tid2 ? TrackerFailure::Refused : TrackerFailure::AnnounceProtocol;
         return out;
     }
     if (action != kActionAnnounce || read_u32_be(resp.data() + 4) != tid2 || resp.size() < 20) {
         out.failure_reason = "bad announce response";
+        out.failure = TrackerFailure::AnnounceProtocol;
         return out;
     }
 

@@ -1082,7 +1082,8 @@ socket_t create_udp_socket(int port, const std::string& bind_address, AddressFam
 // Build a sockaddr for sending UDP data to the given host:port.
 // For DualStack/IPv6 sockets, IPv4 addresses are mapped to ::ffff:x.x.x.x
 static bool build_udp_dest_addr(const std::string& host, int port, AddressFamily af,
-                                sockaddr_storage& addr, socklen_t& addr_len) {
+                                sockaddr_storage& addr, socklen_t& addr_len, UdpSendFailure* failure) {
+    if (failure) *failure = UdpSendFailure::Address;
     memset(&addr, 0, sizeof(addr));
 
     // Native IPv6 address, or hostname that must resolve to IPv6 (pure IPv6 socket).
@@ -1094,6 +1095,7 @@ static bool build_udp_dest_addr(const std::string& host, int port, AddressFamily
     } else if (af == AddressFamily::IPv6) {
         ipv6_host = network_utils::resolve_hostname_v6(host);
         if (ipv6_host.empty()) {
+            if (failure) *failure = UdpSendFailure::Resolve;
             LOG_SOCKET_DEBUG("Failed to resolve hostname to IPv6: " << host);
             return false;
         }
@@ -1113,6 +1115,7 @@ static bool build_udp_dest_addr(const std::string& host, int port, AddressFamily
     // Resolve IPv4 / hostname
     std::string resolved_ip = network_utils::resolve_hostname(host);
     if (resolved_ip.empty()) {
+        if (failure) *failure = UdpSendFailure::Resolve;
         LOG_SOCKET_ERROR("Failed to resolve hostname: " << host);
         return false;
     }
@@ -1148,22 +1151,29 @@ static bool build_udp_dest_addr(const std::string& host, int port, AddressFamily
 
 int send_udp_data(socket_t socket, const std::vector<uint8_t>& data,
                   const std::string& host, int port, AddressFamily af) {
+    return send_udp_data(socket,data,host,port,af,nullptr);
+}
+int send_udp_data(socket_t socket, const std::vector<uint8_t>& data,
+                  const std::string& host, int port, AddressFamily af, UdpSendFailure* failure) {
+    if (failure) *failure = UdpSendFailure::None;
     LOG_SOCKET_DEBUG("Sending " << data.size() << " bytes to " << host << ":" << port);
 
     sockaddr_storage dest_addr;
     socklen_t addr_len;
-    if (!build_udp_dest_addr(host, port, af, dest_addr, addr_len)) {
+    if (!build_udp_dest_addr(host, port, af, dest_addr, addr_len, failure)) {
         return -1;
     }
 
     int bytes_sent = sendto(socket, (char*)data.data(), data.size(), 0,
                             reinterpret_cast<sockaddr*>(&dest_addr), addr_len);
     if (bytes_sent == RATS_SOCKET_ERROR) {
+        if (failure) *failure = UdpSendFailure::Send;
         LOG_SOCKET_ERROR("Failed to send UDP data to " << host << ":" << port
                          << " (error: " << socket_error_string(get_last_socket_error()) << ")");
         return -1;
     }
 
+    if (failure) *failure = UdpSendFailure::None;
     LOG_SOCKET_DEBUG("Successfully sent " << bytes_sent << " bytes to " << host << ":" << port);
     return bytes_sent;
 }

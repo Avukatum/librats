@@ -42,6 +42,8 @@ struct TrackerRequest {
     int           numwant    = 50;
 };
 
+enum class TrackerFailure { Unknown, Cancelled, Configuration, LocalSocket, Resolve, Send, Receive,
+    ConnectNoDatagram, AnnounceNoDatagram, ConnectProtocol, AnnounceProtocol, Refused };
 struct TrackerResponse {
     bool                 success    = false;
     std::string          failure_reason;
@@ -50,6 +52,7 @@ struct TrackerResponse {
     std::uint32_t        complete   = 0;     ///< seeders
     std::uint32_t        incomplete = 0;     ///< leechers
     std::vector<Address> peers;
+    TrackerFailure failure = TrackerFailure::Unknown;
 };
 
 /// Polled by the blocking announce so a caller can abort it early (e.g. on

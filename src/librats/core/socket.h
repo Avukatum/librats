@@ -312,6 +312,11 @@ socket_t create_udp_socket(int port = 0, const std::string& bind_address = "",
 int send_udp_data(socket_t socket, const std::vector<uint8_t>& data, const std::string& host, int port,
                   AddressFamily af = AddressFamily::DualStack);
 
+// Optional diagnostics for the same host-string send path, with no additional DNS lookup.
+enum class UdpSendFailure { None, Resolve, Address, Send };
+int send_udp_data(socket_t socket, const std::vector<uint8_t>& data, const std::string& host, int port,
+                  AddressFamily af, UdpSendFailure* failure);
+
 /**
  * Send UDP data to a numeric Address. Unlike the host-string overload this does no
  * hostname resolution and no inet_pton — the destination sockaddr is filled straight
