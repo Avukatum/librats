@@ -698,11 +698,11 @@ void Client::report_connection_diagnostics(const char* phase) {
         ++active[i];
         if (pc->diagnostic_transport_up()) ++connected[i];
         if (pc->handshake_done()) ++handshaken[i];
-        else oldest_prehandshake_ms[i] = std::max(oldest_prehandshake_ms[i], age(pc->diagnostic_created()));
+        else oldest_prehandshake_ms[i] = (std::max)(oldest_prehandshake_ms[i], age(pc->diagnostic_created()));
     }
     for (const auto& [socket, p] : pending_connects_) {
         ++pending[p.group];
-        oldest_pending_ms[p.group] = std::max(oldest_pending_ms[p.group], age(p.started));
+        oldest_pending_ms[p.group] = (std::max)(oldest_pending_ms[p.group], age(p.started));
     }
     std::size_t metadata_jobs = 0;
     for (const auto& [hash,t] : torrents_) if (t->is_metadata_only()) ++metadata_jobs;
