@@ -45,16 +45,23 @@ void Reactor::run_one(int timeout_ms) {
     PollResult results[128];
     const int n = poller_->wait(results, 128, wait_ms);
 
+    // Record registration identity before any handler can remove/reuse a later fd.
+    // A readiness event belongs to the registration that existed at wait return.
+    std::uint64_t generations[128]{};
+    for (int i = 0; i < n; ++i) {
+        auto it = handlers_.find(results[i].fd);
+        if (it != handlers_.end()) generations[i] = it->second.generation;
+    }
     for (int i = 0; i < n; ++i) {
         if (results[i].fd == notifier_.fd()) {
             notifier_.drain();
             continue;
         }
         auto it = handlers_.find(results[i].fd);
-        if (it == handlers_.end()) continue;
+        if (it == handlers_.end() || it->second.generation != generations[i]) continue;
         // Copy the callback: it may remove this very fd (and destroy the stored
         // std::function) while running.
-        IoCallback cb = it->second;
+        IoCallback cb = it->second.callback;
         cb(results[i].events);
     }
 
@@ -69,11 +76,9 @@ void Reactor::run_tasks() {
 }
 
 bool Reactor::add(socket_t fd, std::uint32_t events, IoCallback cb) {
-    handlers_[fd] = std::move(cb);
-    if (!poller_->add(fd, events)) {
-        handlers_.erase(fd);
-        return false;
-    }
+    // A duplicate add must not erase the existing registration/callback.
+    if (handlers_.count(fd) || !poller_->add(fd, events)) return false;
+    handlers_.emplace(fd, Handler{std::move(cb), ++next_handler_generation_});
     return true;
 }
 

@@ -247,6 +247,10 @@ void Torrent::on_connect_failed(const std::string& ip, std::uint16_t port) {
     peer_list_.on_connect_failed(ip, port, PeerList::Clock::now());
 }
 
+void Torrent::on_connect_deferred(const std::string& ip, std::uint16_t port) {
+    peer_list_.on_connect_deferred(ip, port, PeerList::Clock::now());
+}
+
 // ---- scheduling ----
 
 void Torrent::schedule_tick() {

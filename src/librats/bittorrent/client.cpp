@@ -45,6 +45,16 @@ void Client::stop() {
     opened_ = false;
     report_connection_diagnostics("before_stop");
     if (reap_timer_ != kInvalidTimerId) { reactor_.cancel(reap_timer_); reap_timer_ = kInvalidTimerId; }
+    // Claim and close pending sockets before their owners are destroyed.
+    while (!pending_connects_.empty()) {
+        const auto it = pending_connects_.begin();
+        const auto s = it->first;
+        auto p = take_pending(s, it->second.id);
+        auto& d = connection_diagnostics_[p->group];
+        ++d.pending_cancelled;
+        d.cancelled_age.add(ConnectionDiagnostics::Clock::now()-p->started);
+        close_socket(s);
+    }
     for (auto& [hash, t] : torrents_) {
         // Drop the traversal too: nothing consumes its result any more, and it would
         // keep hammering the DHT for a torrent that no longer exists.
@@ -53,15 +63,6 @@ void Client::stop() {
     }
     torrents_.clear();
     connections_.clear();
-    // Reclaim any outbound sockets still mid-connect (their completion lambda will
-    // never run now that the reactor is stopped).
-    for (const auto& [s, pending] : pending_connects_) {
-        ++connection_diagnostics_[pending.group].pending_cancelled;
-        reactor_.cancel(pending.deadline);
-        reactor_.remove(s);
-        close_socket(s);
-    }
-    pending_connects_.clear();
     if (is_valid_socket(listener_)) { reactor_.remove(listener_); close_socket(listener_); listener_ = RATS_INVALID_SOCKET; }
     // After connections_, so every UtpPeerLink has already handed its stream back.
     utp_.close();
@@ -218,6 +219,7 @@ void Client::adopt_inbound(std::unique_ptr<PeerLink> link, std::string ip, std::
     pc->attach_diagnostics(connection_diagnostics_[group], true);
     PeerConnection* raw = pc.get();
     connections_.push_back(std::move(pc));
+    update_connection_peaks();
     raw->start();
 }
 
@@ -258,7 +260,7 @@ bool Client::resolve_mse_skey(const std::uint8_t* obfuscated, const std::uint8_t
 void Client::connect_peer(Torrent& torrent, const PeerList::Endpoint& peer) {
     if (connections_.size() >= kMaxConnections) {
         ++outgoing_cap_rejected_;
-        torrent.on_connect_failed(peer.ip, peer.port);
+        torrent.on_connect_deferred(peer.ip, peer.port);
         return;
     }
 
@@ -277,7 +279,7 @@ void Client::connect_peer(Torrent& torrent, const PeerList::Endpoint& peer) {
     }
     if (!config_.enable_outgoing_tcp) {
         ++outgoing_transport_disabled_;
-        torrent.on_connect_failed(peer.ip, peer.port);
+        torrent.on_connect_deferred(peer.ip, peer.port);
         return;
     }
     opts.retry_other_form_on_failure = enc_alternates;
@@ -309,84 +311,153 @@ bool Client::connect_peer_utp(Torrent& torrent, const PeerList::Endpoint& peer, 
     LOG_DEBUG("bt.client", "dialing " << peer.ip << ':' << peer.port << " over uTP");
     PeerConnection* raw = pc.get();
     connections_.push_back(std::move(pc));
+    update_connection_peaks();
     raw->start();
     return true;
 }
 
+void Client::update_connection_peaks() {
+    pending_peak_ = (std::max)(pending_peak_, pending_connects_.size());
+    total_connections_peak_ = (std::max)(total_connections_peak_, connections_.size() + pending_connects_.size());
+}
+
+std::optional<Client::PendingConnect> Client::take_pending(socket_t s, std::uint64_t id,
+                                                          bool registered, bool timer_fired) {
+    auto it = pending_connects_.find(s);
+    if (it == pending_connects_.end() || it->second.id != id) return std::nullopt;
+    PendingConnect p = std::move(it->second);
+    pending_connects_.erase(it); // claim ownership before removing registrations
+    if (!timer_fired && p.deadline != kInvalidTimerId) reactor_.cancel(p.deadline);
+    if (registered) reactor_.remove(s);
+    return p;
+}
+
+Torrent* Client::pending_owner(const PendingConnect& p) {
+    auto owner = p.owner.lock();
+    if (!owner || !owner->load(std::memory_order_acquire)) return nullptr;
+    auto it = torrents_.find(p.hash);
+    if (it == torrents_.end() || !it->second) return nullptr;
+    return it->second->lifetime_token().lock() == owner ? it->second.get() : nullptr;
+}
+
+void Client::cancel_pending_for(Torrent& torrent, bool removed) {
+    const auto owner = torrent.lifetime_token().lock();
+    for (auto it = pending_connects_.begin(); it != pending_connects_.end();) {
+        auto current = it++;
+        if (current->second.hash != torrent.info_hash() ||
+            current->second.owner.lock() != owner) continue;
+        const auto s = current->first;
+        auto p = take_pending(s, current->second.id);
+        auto& d = connection_diagnostics_[p->group];
+        ++d.pending_cancelled;
+        if (removed) ++d.cancelled_owner_removed;
+        else {
+            ++d.cancelled_paused;
+            torrent.on_connect_deferred(p->ip, p->port);
+        }
+        d.cancelled_age.add(ConnectionDiagnostics::Clock::now()-p->started);
+        close_socket(s);
+    }
+}
+
 void Client::connect_peer_tcp(Torrent& torrent, const PeerList::Endpoint& endpoint, DialOptions enc) {
-    const std::string   ip   = endpoint.ip;
-    const std::uint16_t port = endpoint.port;
     const unsigned group = torrent.is_metadata_only() ? 0 : 1;
     auto& diag = connection_diagnostics_[group];
+    if (pending_connects_.size() >= kMaxPendingTcp) {
+        ++diag.pending_cap_rejected;
+        torrent.on_connect_deferred(endpoint.ip, endpoint.port);
+        return;
+    }
     ++diag.dial;
     const auto started = ConnectionDiagnostics::Clock::now();
-    socket_t s = tcp_connect_start(ip, int(port));
+    socket_t s = tcp_connect_start(endpoint.ip, int(endpoint.port));
     if (!is_valid_socket(s)) {
+        // This legacy API does not distinguish local socket creation failures
+        // from synchronous remote failures. Preserve its existing classification.
         ++diag.start_failed;
         diag.connect_fail.add(ConnectionDiagnostics::Clock::now()-started);
-        torrent.on_connect_failed(ip, port); return;
+        torrent.on_connect_failed(endpoint.ip, endpoint.port);
+        return;
     }
 
-    // Capture the info-hash, not a raw Torrent*: the torrent may be removed before
-    // the connect completes, so we re-resolve it (and bail if it's gone) rather
-    // than dereference a dangling pointer (H10). The socket is tracked so a
-    // mid-connect stop() can reclaim it.
-    const InfoHash ih = torrent.info_hash();
-
-    // The connect deadline. Whichever of the two fires first takes the socket out
-    // of pending_connects_; the other then finds it gone and does nothing, so the
-    // fd is closed exactly once and the peer is reported to the torrent once.
-    const TimerId deadline = reactor_.schedule(config_.connect_timeout, [this, s, ih, ip, port, group, started] {
-        if (pending_connects_.erase(s) == 0) return;  // the connect already completed
-        ++connection_diagnostics_[group].connect_timeout;
-        connection_diagnostics_[group].connect_fail.add(ConnectionDiagnostics::Clock::now()-started);
-        reactor_.remove(s);
-        close_socket(s);
-        LOG_DEBUG("bt.client", "connect to " << ip << ':' << port << " timed out after "
-                               << config_.connect_timeout.count() << " ms");
-        auto it = torrents_.find(ih);
-        if (it != torrents_.end()) it->second->on_connect_failed(ip, port);
-    });
-    pending_connects_.emplace(s, PendingConnect{deadline, started, group});
-
-    const auto diag_owner = torrent.lifetime_token();
-    const bool registered = reactor_.add(s, PollOut, [this, ih, s, ip, port, enc, diag_owner, group, started](std::uint32_t) {
-        auto pending = pending_connects_.find(s);
-        if (pending == pending_connects_.end()) return;  // the deadline already reclaimed it
-        reactor_.cancel(pending->second.deadline);
-        pending_connects_.erase(pending);
-        reactor_.remove(s);  // done watching for connect completion
-        auto it = torrents_.find(ih);
-        Torrent* t = (it != torrents_.end()) ? it->second.get() : nullptr;
-        auto& diag = connection_diagnostics_[group];
-        const int error = tcp_connect_result(s);
-        if (error != 0 || !t) {
-            if (error != 0) {
-                ++diag.connect_error;
-                diag.record_socket_error(error);
-                diag.connect_fail.add(ConnectionDiagnostics::Clock::now()-started);
-            } else {
-                ++diag.orphan;
-                ++diag.connected;
-                diag.connect_ok.add(ConnectionDiagnostics::Clock::now()-started);
-            }
+    const std::uint64_t id = ++next_pending_id_;
+    pending_connects_.emplace(s, PendingConnect{kInvalidTimerId, started, group, id,
+                                               torrent.info_hash(), torrent.lifetime_token(),
+                                               endpoint.ip, endpoint.port});
+    update_connection_peaks();
+    const bool registered = reactor_.add(s, PollOut, [this, s, id, enc, group](std::uint32_t) {
+        auto p = take_pending(s, id);
+        auto& d = connection_diagnostics_[group];
+        if (!p) { ++d.stale_completion; return; }
+        Torrent* t = pending_owner(*p);
+        if (!t || !t->accepts_outgoing_connections()) {
+            ++d.pending_cancelled;
+            if (!t) ++d.stale_completion;
+            else { ++d.cancelled_paused; t->on_connect_deferred(p->ip, p->port); }
+            d.cancelled_age.add(ConnectionDiagnostics::Clock::now()-p->started);
             close_socket(s);
-            if (t) t->on_connect_failed(ip, port);
             return;
         }
-        diag.connect_ok.add(ConnectionDiagnostics::Clock::now()-started);
-        if (auto owner = diag_owner.lock(); owner && owner->load(std::memory_order_acquire))
-            t->note_metadata_tcp_connected();
+        const int error = tcp_connect_result(s);
+        if (error != 0) {
+            ++d.connect_error;
+            d.record_socket_error(error);
+            d.connect_fail.add(ConnectionDiagnostics::Clock::now()-p->started);
+            close_socket(s);
+            t->on_connect_failed(p->ip, p->port);
+            return;
+        }
+        d.connect_ok.add(ConnectionDiagnostics::Clock::now()-p->started);
+        t->note_metadata_tcp_connected();
+        if (connections_.size() >= kMaxConnections) {
+            // The TCP handshake succeeded but there is no PeerConnection slot.
+            ++d.connected;
+            ++d.promotion_cap_rejected;
+            close_socket(s);
+            t->on_connect_deferred(p->ip, p->port);
+            return;
+        }
         auto pc = std::make_unique<PeerConnection>(reactor_,
                                                    std::make_unique<TcpPeerLink>(reactor_, s),
                                                    /*outgoing=*/true, t->info_hash(), peer_id_,
-                                                   t->num_pieces(), t, ip, port, enc);
-        pc->attach_diagnostics(diag, true);
+                                                   t->num_pieces(), t, p->ip, p->port, enc);
+        pc->attach_diagnostics(d, true);
         PeerConnection* raw = pc.get();
         connections_.push_back(std::move(pc));
+        update_connection_peaks();
         raw->start();
     });
-    if (!registered) ++diag.poll_add_failed; // preserve the existing deadline cleanup
+    if (!registered) {
+        auto p = take_pending(s, id, false);
+        ++diag.poll_add_failed;
+        ++diag.pending_cancelled;
+        diag.cancelled_age.add(ConnectionDiagnostics::Clock::now()-started);
+        close_socket(s);
+        if (p) if (auto* t = pending_owner(*p)) t->on_connect_deferred(p->ip, p->port);
+        return;
+    }
+
+    // Install the timer only after a successful poll registration. No I/O
+    // callbacks can run here until this reactor-thread method returns.
+    pending_connects_.at(s).deadline = reactor_.schedule(config_.connect_timeout, [this, s, id, group] {
+        auto p = take_pending(s, id, true, true);
+        auto& d = connection_diagnostics_[group];
+        if (!p) { ++d.stale_completion; return; }
+        close_socket(s);
+        Torrent* t = pending_owner(*p);
+        if (!t || !t->accepts_outgoing_connections()) {
+            ++d.pending_cancelled;
+            if (!t) ++d.stale_completion;
+            else { ++d.cancelled_paused; t->on_connect_deferred(p->ip, p->port); }
+            d.cancelled_age.add(ConnectionDiagnostics::Clock::now()-p->started);
+            return;
+        }
+        ++d.connect_timeout;
+        d.connect_fail.add(ConnectionDiagnostics::Clock::now()-p->started);
+        LOG_DEBUG("bt.client", "connect to " << p->ip << ':' << p->port << " timed out after "
+                               << config_.connect_timeout.count() << " ms");
+        t->on_connect_failed(p->ip, p->port);
+    });
 }
 
 void Client::metadata_source_available(const InfoHash& info_hash, bool available) {
@@ -573,6 +644,7 @@ void Client::remove_torrent_impl(const InfoHash& info_hash) {
     auto it = torrents_.find(info_hash);
     if (it == torrents_.end()) return;
     LOG_INFO("bt.client", "removed torrent " << short_hash(info_hash));
+    cancel_pending_for(*it->second, true);
     it->second->stop();  // closes the peers the torrent has registered in its peer list
     // stop() only closes connections the torrent knows about (its peers_ list). An
     // *outgoing* connection that has completed connect() but not yet the wire
@@ -631,7 +703,10 @@ std::optional<TorrentInfo> Client::torrent_metadata(const InfoHash& info_hash) {
 void Client::pause_torrent(const InfoHash& info_hash) {
     run_on_reactor([&] {
         auto it = torrents_.find(info_hash);
-        if (it != torrents_.end() && it->second) it->second->pause();
+        if (it != torrents_.end() && it->second) {
+            it->second->pause();
+            cancel_pending_for(*it->second, false);
+        }
     });
 }
 
@@ -709,6 +784,8 @@ void Client::report_connection_diagnostics(const char* phase) {
     LOG_INFO("bt.diag", "BT state phase=" << phase << " torrents=" << torrents_.size()
              << " metadataTorrents=" << metadata_jobs << " peerObjects=" << connections_.size()
              << " pendingTcp=" << pending_connects_.size() << " utpStreams=" << utp_.num_streams()
+             << " connectionCap=" << kMaxConnections << " pendingCap=" << kMaxPendingTcp
+             << " pendingPeak=" << pending_peak_ << " totalConnectionsPeak=" << total_connections_peak_
              << " registeredHandlers=" << reactor_.diagnostic_handlers()
              << " timerHeap=" << reactor_.diagnostic_timer_heap()
              << " timerTombstones=" << reactor_.diagnostic_timer_tombstones()
@@ -723,6 +800,11 @@ void Client::report_connection_diagnostics(const char* phase) {
                  << " dial=" << d.dial << " startFailed=" << d.start_failed << " connectTimeout=" << d.connect_timeout
                  << " connectError=" << d.connect_error << " orphan=" << d.orphan << " pendingCancelled=" << d.pending_cancelled
                  << " pollAddFailed=" << d.poll_add_failed << " created=" << d.created << " connected=" << d.connected
+                 << " cancelledOwnerRemoved=" << d.cancelled_owner_removed << " cancelledPaused=" << d.cancelled_paused
+                 << " staleCompletion=" << d.stale_completion << " pendingCapRejected=" << d.pending_cap_rejected
+                 << " promotionCapRejected=" << d.promotion_cap_rejected
+                 << " cancelledAgeN=" << d.cancelled_age.count << " cancelledAgeSumMs=" << d.cancelled_age.sum_ms
+                 << " cancelledAgeMs=" << d.cancelled_age.max_ms
                  << " handshake=" << d.handshake << " extended=" << d.extended << " metadataSource=" << d.metadata_source
                  << " metadataSuccess=" << d.metadata_success << " closed=" << d.closed << " freed=" << d.freed
                  << " freedWithoutClose=" << d.freed_without_close << " preconnectClosed=" << d.preconnect_closed

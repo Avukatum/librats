@@ -34,6 +34,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <type_traits>
 #include <unordered_map>
@@ -203,6 +204,7 @@ public:
     /// Beyond this, inbound sockets are accepted and immediately closed so a flood
     /// of incoming connections can't exhaust memory / file descriptors.
     static constexpr std::size_t kMaxConnections = 200;
+    static constexpr std::size_t kMaxPendingTcp = 300;
 
 private:
     void open_listener();
@@ -290,17 +292,27 @@ private:
     ConnectionDiagnostics::Clock::time_point last_connection_report_{};
     ConnectionDiagnostics::Latency reap_lateness_;
     std::vector<std::unique_ptr<PeerConnection>>      connections_;
-    /// Outbound sockets still waiting for connect() to complete, each mapped to the
-    /// timer that abandons it at Config::connect_timeout. Tracked so a mid-connect
-    /// stop() can close them, so the completion looks the torrent up by info-hash
-    /// rather than holding a raw Torrent* that may have been removed, and so the
-    /// deadline and the completion can each tell whether the other got there first.
+    // A socket handle alone is not an identity: the OS can reuse it. Every
+    // attempt has a monotonically increasing id and the original torrent token.
     struct PendingConnect {
-        TimerId deadline;
+        TimerId deadline = kInvalidTimerId;
         ConnectionDiagnostics::Clock::time_point started;
         unsigned group;
+        std::uint64_t id;
+        InfoHash hash;
+        std::weak_ptr<std::atomic<bool>> owner;
+        std::string ip;
+        std::uint16_t port;
     };
     std::unordered_map<socket_t, PendingConnect> pending_connects_;
+    std::uint64_t next_pending_id_ = 0;
+    std::size_t pending_peak_ = 0, total_connections_peak_ = 0;
+    // All operations are reactor-owned (or after joining it at stop()).
+    std::optional<PendingConnect> take_pending(socket_t s, std::uint64_t id,
+                                               bool registered = true, bool timer_fired = false);
+    Torrent* pending_owner(const PendingConnect& p);
+    void cancel_pending_for(Torrent& torrent, bool removed);
+    void update_connection_peaks();
 
     // Rate sampling (updated on the reactor thread once per second).
     std::atomic<std::uint64_t>            down_rate_{0};

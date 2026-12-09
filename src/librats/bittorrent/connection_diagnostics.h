@@ -30,7 +30,9 @@ struct ConnectionDiagnostics {
         preconnect_closed = 0, prehandshake_closed = 0,
         local_release = 0, timeout_close = 0, reset_close = 0,
         io_close = 0, protocol_close = 0, eof_close = 0, other_close = 0;
-    Latency connect_ok, connect_fail, handshake_latency;
+    std::uint64_t cancelled_owner_removed = 0, cancelled_paused = 0,
+        stale_completion = 0, pending_cap_rejected = 0, promotion_cap_rejected = 0;
+    Latency connect_ok, connect_fail, handshake_latency, cancelled_age;
     std::array<ErrorCode,32> socket_errors{};
     std::uint64_t socket_errors_other = 0;
     void record_socket_error(int code) noexcept {

@@ -63,6 +63,8 @@ public:
         /// When our last connection to this peer *ended*. Zero until one does,
         /// which is what lets a freshly discovered peer be dialed immediately.
         Clock::time_point last_attempt{};
+        // Local resource pressure is not a failure of the remote endpoint.
+        Clock::time_point deferred_until{};
         /// Whether the next dial should be obfuscated. Starts true — nearly every
         /// client in the swarm speaks MSE, and a good part of it accepts nothing
         /// else — and flips on each attempt so a peer is eventually tried both
@@ -157,6 +159,8 @@ public:
 
     /// The outbound connect itself never completed (refused, unreachable, timed out).
     void on_connect_failed(const std::string& ip, std::uint16_t port, Clock::time_point now);
+    // Release a locally rejected attempt without incrementing fail_count.
+    void on_connect_deferred(const std::string& ip, std::uint16_t port, Clock::time_point now);
 
     void ban(const std::string& ip, std::uint16_t port);
 
@@ -176,7 +180,7 @@ private:
     /// Eligible *and* past its reconnect backoff. A peer never dialed
     /// (last_attempt == {}) is always ready.
     bool ready(const Peer& p, Clock::time_point now) const noexcept {
-        if (!eligible(p)) return false;
+        if (!eligible(p) || now < p.deferred_until) return false;
         if (p.last_attempt == Clock::time_point{}) return true;
         return now - p.last_attempt >= (p.fail_count + 1) * kMinReconnectInterval;
     }

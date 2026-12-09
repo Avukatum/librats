@@ -113,6 +113,16 @@ void PeerList::on_connect_failed(const std::string& ip, std::uint16_t port, Cloc
     ++it->second.fail_count;
 }
 
+void PeerList::on_connect_deferred(const std::string& ip, std::uint16_t port, Clock::time_point now) {
+    auto it = peers_.find(key(ip, port));
+    if (it == peers_.end() || !it->second.connecting || it->second.connected) return;
+    Peer& p = it->second;
+    p.connecting = false;
+    // No handshake form was tried. Undo the optimistic flip at hand-out.
+    p.prefer_encrypted = !p.prefer_encrypted;
+    p.deferred_until = now + std::chrono::seconds(2);
+}
+
 void PeerList::ban(const std::string& ip, std::uint16_t port) {
     auto it = peers_.find(key(ip, port));
     if (it != peers_.end()) it->second.banned = true;

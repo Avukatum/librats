@@ -81,7 +81,9 @@ private:
     TimerQueue                                   timers_;
     MpscQueue<Task>                              tasks_;
     Notifier                                     notifier_;
-    std::unordered_map<socket_t, IoCallback>     handlers_;
+    struct Handler { IoCallback callback; std::uint64_t generation; };
+    std::unordered_map<socket_t, Handler>        handlers_;
+    std::uint64_t next_handler_generation_ = 0;
     std::vector<Task>                            task_scratch_;
 
     std::atomic<bool> running_{false};

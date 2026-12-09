@@ -94,6 +94,7 @@ public:
     /// running or not paused.
     void resume();
     bool is_paused() const noexcept { return paused_; }
+    bool accepts_outgoing_connections() const noexcept { return running_ && !paused_; }
 
     /// Queue a peer to connect to (deduplicated). Connects promptly if running.
     void add_peer(const std::string& ip, std::uint16_t port);
@@ -161,6 +162,7 @@ public:
 
     /// Called by the host when an outgoing connect attempt fails.
     void on_connect_failed(const std::string& ip, std::uint16_t port);
+    void on_connect_deferred(const std::string& ip, std::uint16_t port);
 
     // ---- PeerConnection::Observer ----
     void on_handshake(PeerConnection&, const InfoHash&, const PeerId&) override;
