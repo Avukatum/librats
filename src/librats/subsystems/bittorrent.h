@@ -109,6 +109,10 @@ public:
     void get_torrent_metadata(const std::string& info_hash_hex,
                               MetadataCallback callback, int timeout_ms = 60000);
 
+    /// Interactive lookup may observe an existing owner without changing its callbacks or deadlines.
+    void get_torrent_metadata_interactive(const std::string& info_hash_hex,
+                                          MetadataCallback callback, int timeout_ms = 60000);
+
     /// Fetch metadata directly from a known peer (the fast path used when a spider
     /// announce told us exactly who has it).
     void get_torrent_metadata_from_peer(const std::string& info_hash_hex,
@@ -124,7 +128,7 @@ private:
     DhtClient* active_dht() const;
 
     void fetch_metadata_impl(const std::string& info_hash_hex, const std::string& ip,
-                             uint16_t port, bool direct, MetadataCallback callback, int timeout_ms, Address source = {});
+                             uint16_t port, bool direct, MetadataCallback callback, int timeout_ms, Address source = {}, bool observe_existing = false);
 
     Config                              config_;
     ServiceRegistry*                    services_ = nullptr;

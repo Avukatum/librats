@@ -131,6 +131,11 @@ void Bittorrent::get_torrent_metadata(const std::string& info_hash_hex,
     fetch_metadata_impl(info_hash_hex, "", 0, /*direct=*/false, std::move(callback), timeout_ms);
 }
 
+void Bittorrent::get_torrent_metadata_interactive(const std::string& info_hash_hex,
+                                                  MetadataCallback callback, int timeout_ms) {
+    fetch_metadata_impl(info_hash_hex, "", 0, false, std::move(callback), timeout_ms, {}, true);
+}
+
 void Bittorrent::get_torrent_metadata_from_peer(const std::string& info_hash_hex,
                                                 const std::string& ip, uint16_t port,
                                                 MetadataCallback callback, int timeout_ms) {
@@ -144,7 +149,7 @@ void Bittorrent::get_torrent_metadata_from_dht_node(const std::string& info_hash
 
 void Bittorrent::fetch_metadata_impl(const std::string& info_hash_hex, const std::string& ip,
                                      uint16_t port, bool direct, MetadataCallback callback,
-                                     int timeout_ms, Address source) {
+                                     int timeout_ms, Address source, bool observe_existing) {
     if (!client_) {
         if (callback) callback(bittorrent::TorrentInfo{}, false, "bittorrent not running");
         return;
@@ -177,7 +182,7 @@ void Bittorrent::fetch_metadata_impl(const std::string& info_hash_hex, const std
 
     // All Client mutations happen on its reactor thread.
     const std::string magnet = "magnet:?xt=urn:btih:" + info_hash_hex;
-    client_->reactor().post([this, magnet, ip, port, direct, state, source, hash = *ih] {
+    client_->reactor().post([this, magnet, ip, port, direct, state, source, observe_existing, hash = *ih] {
         {
             std::lock_guard<std::mutex> lk(meta_mutex_);
             if (state->done || meta_stopping_) return;
@@ -188,6 +193,20 @@ void Bittorrent::fetch_metadata_impl(const std::string& info_hash_hex, const std
             if (existing->has_metadata()) {
                 state->info = existing->torrent_info();
                 state->success = true;
+            } else if (observe_existing) {
+                // A single interactive waiter is admitted by the application.
+                // Weak state means a timed-out waiter retains no metadata or job.
+                existing->set_metadata_observer([this, weak = std::weak_ptr<State>(state)](const bittorrent::TorrentInfo* info) {
+                    const auto watched = weak.lock();
+                    if (!watched) return;
+                    std::lock_guard<std::mutex> guard(meta_mutex_);
+                    if (watched->done) return;
+                    if (info) { watched->info = *info; watched->success = true; }
+                    else watched->error = "active torrent ended without metadata";
+                    watched->done = true;
+                    meta_cv_.notify_all();
+                });
+                return; // no ownership: never remove or cancel this torrent
             } else {
                 state->error = "torrent already active";
             }

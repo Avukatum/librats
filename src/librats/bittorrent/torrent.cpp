@@ -89,6 +89,7 @@ void Torrent::stop() {
     if (!running_) return;
     running_ = false;
     paused_  = false;
+    if (metadata_observer_) { auto observer = std::move(metadata_observer_); observer(has_metadata_ ? &info_ : nullptr); }
     if (metadata_only_ && !has_metadata_ && on_metadata_failed_)
         on_metadata_failed_("metadata cancelled");
     LOG_INFO("bt.torrent", short_hash(info_hash()) << " stopped (" << peers_.size() << " peers)");
@@ -872,6 +873,7 @@ void Torrent::try_complete_metadata() {
         refresh_metadata_source();
         LOG_INFO("bt.meta", short_hash(info_hash()) << " ✓ metadata resolved: \"" << info_.name()
                             << "\" " << info_.num_pieces() << " pieces, " << info_.total_size() << " bytes");
+        if (metadata_observer_) { auto observer = std::move(metadata_observer_); observer(&info_); }
         if (on_metadata_) on_metadata_(info_);
         if (!metadata_only_) promote_to_downloading();
     } else {

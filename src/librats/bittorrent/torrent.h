@@ -122,6 +122,8 @@ public:
     void set_complete_callback(std::function<void()> cb) { on_complete_ = std::move(cb); }
     /// Fired once when metadata is obtained for a magnet torrent (with the completed info).
     void set_metadata_callback(std::function<void(const TorrentInfo&)> cb) { on_metadata_ = std::move(cb); }
+    // Separate one-shot interactive observer, never replaces the owning callback.
+    void set_metadata_observer(std::function<void(const TorrentInfo*)> cb) { metadata_observer_ = std::move(cb); }
 
     // Only temporary indexer magnets use this mode; normal downloads keep
     // their previous behavior. Set on the reactor before the first tick.
@@ -318,6 +320,7 @@ private:
     TimerId                                  tick_timer_ = kInvalidTimerId;
     std::function<void()>                    on_complete_;
     std::function<void(const TorrentInfo&)>  on_metadata_;
+    std::function<void(const TorrentInfo*)> metadata_observer_;
 };
 
 } // namespace librats::bittorrent
