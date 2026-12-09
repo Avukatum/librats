@@ -32,6 +32,7 @@ struct ConnectionDiagnostics {
         io_close = 0, protocol_close = 0, eof_close = 0, other_close = 0;
     std::uint64_t cancelled_owner_removed = 0, cancelled_paused = 0,
         stale_completion = 0, pending_cap_rejected = 0, promotion_cap_rejected = 0;
+    std::uint64_t extended_tx_attempt = 0, listen_port_advertised_attempt = 0;
     Latency connect_ok, connect_fail, handshake_latency, cancelled_age;
     std::array<ErrorCode,32> socket_errors{};
     std::uint64_t socket_errors_other = 0;

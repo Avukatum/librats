@@ -775,10 +775,17 @@ void Client::report_connection_diagnostics(const char* phase) {
     const auto now = ConnectionDiagnostics::Clock::now();
     last_connection_report_ = now;
     inbound_history_.prune(now);
-    if (std::string(phase) == "periodic" || std::string(phase) == "final") {
-        LOG_INFO("bt.diag", "BT inbound stats phase=" << phase << " group=tcp_in" << inbound_windows_[0].report(now, inbound_history_));
-        if (inbound_windows_[1].accepted || inbound_windows_[1].lifetime.count || inbound_windows_[1].freedWithoutClose || inbound_windows_[1].parsed || inbound_windows_[1].extended || inbound_windows_[1].sessionIps.estimate())
-            LOG_INFO("bt.diag", "BT inbound stats phase=" << phase << " group=utp_in" << inbound_windows_[1].report(now, inbound_history_));
+    if (std::string(phase) == "begin") {
+        for (auto& w : inbound_windows_) w.start = now;
+    } else if (std::string(phase) == "periodic" || std::string(phase) == "final") {
+        auto tcp = inbound_windows_[0].report(now, inbound_history_);
+        auto& u = inbound_windows_[1];
+        const bool utp_activity = u.accepted || u.lifetime.count || u.freedWithoutClose || u.parsed ||
+            u.extended || u.previousEstimate ||
+            std::any_of(u.events.begin(), u.events.end(), [](auto n) { return n != 0; });
+        auto utp = u.report(now, inbound_history_);
+        LOG_INFO("bt.diag", "BT inbound stats phase=" << phase << " group=tcp_in" << tcp);
+        if (utp_activity) LOG_INFO("bt.diag", "BT inbound stats phase=" << phase << " group=utp_in" << utp);
     }
     std::array<std::uint64_t,6> active{}, connected{}, handshaken{}, closed_waiting{},
         oldest_prehandshake_ms{}, pending{}, oldest_pending_ms{};
@@ -826,6 +833,7 @@ void Client::report_connection_diagnostics(const char* phase) {
                  << " cancelledAgeN=" << d.cancelled_age.count << " cancelledAgeSumMs=" << d.cancelled_age.sum_ms
                  << " cancelledAgeMs=" << d.cancelled_age.max_ms
                  << " handshake=" << d.handshake << " extended=" << d.extended << " metadataSource=" << d.metadata_source
+                 << " extendedHandshakeTxAttempt=" << d.extended_tx_attempt << " listenPortAdvertisedAttempt=" << d.listen_port_advertised_attempt
                  << " metadataSuccess=" << d.metadata_success << " closed=" << d.closed << " freed=" << d.freed
                  << " freedWithoutClose=" << d.freed_without_close << " preconnectClosed=" << d.preconnect_closed
                  << " prehandshakeClosed=" << d.prehandshake_closed << " localRelease=" << d.local_release

@@ -698,7 +698,9 @@ void Torrent::on_extended(PeerConnection& pc, std::uint8_t ext_id, ByteView payl
 
 void Torrent::send_extended_handshake(PeerConnection& pc) {
     const std::uint32_t ms = has_metadata_ ? std::uint32_t(info_.info_dict_bytes().size()) : 0;
-    const Bytes hs = ext::encode_handshake(ms, host_.listen_port());
+    const auto port = host_.listen_port();
+    const Bytes hs = ext::encode_handshake(ms, port);
+    pc.note_extended_tx_diagnostic(port);
     pc.send_extended(0, ByteView(hs));
 }
 

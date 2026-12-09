@@ -160,6 +160,12 @@ public:
     const ConnectionDiagnostics* diagnostics() const noexcept { return diagnostics_; }
     bool diagnostic_transport_up() const noexcept { return diagnostic_transport_up_; }
     ConnectionDiagnostics::Clock::time_point diagnostic_created() const noexcept { return created_; }
+    void note_extended_tx_diagnostic(std::uint16_t port) noexcept {
+        if (diagnostics_ && !closed_) {
+            ++diagnostics_->extended_tx_attempt;
+            if (port) ++diagnostics_->listen_port_advertised_attempt;
+        }
+    }
     void attach_inbound_diagnostics(InboundWindow& window) noexcept { inbound_diag_ = &window; }
     void note_inbound(InboundWindow::Event e, std::size_t bytes=0) noexcept {
         if (inbound_diag_) inbound_diag_->note(e, inbound_flags_, bytes);
