@@ -39,6 +39,7 @@
 #include <chrono>
 #include <cstdint>
 #include <functional>
+#include <deque>
 #include <memory>
 #include <string>
 #include <vector>
@@ -181,7 +182,7 @@ public:
     void send_piece(std::uint32_t piece, std::uint32_t offset, Bytes data);
     void send_cancel(std::uint32_t piece, std::uint32_t offset, std::uint32_t length);
     void send_port(std::uint16_t port);
-    void send_extended(std::uint8_t ext_id, ByteView payload);
+    void send_extended(std::uint8_t ext_id, ByteView payload, std::size_t metadata_data_bytes = 0);
 
 private:
     // ---- PeerLink::Observer ----
@@ -283,6 +284,9 @@ private:
 
     InboundWindow* inbound_diag_ = nullptr;
     std::uint32_t inbound_flags_ = 0;
+    std::uint64_t inbound_written_ = 0;
+    struct MetadataTxMarker { std::uint64_t end; std::size_t bytes; };
+    std::unique_ptr<std::deque<MetadataTxMarker>> inbound_tx_markers_;
     ConnectionDiagnostics* diagnostics_ = nullptr;
     bool diagnostic_transport_up_ = false, diagnostic_extended_ = false,
          diagnostic_source_ = false, diagnostic_success_ = false;

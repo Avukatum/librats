@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <cmath>
 #include <list>
+#include <iterator>
 #include <map>
 #include <sstream>
 #include <unordered_map>
@@ -93,13 +94,13 @@ struct InboundWindow {
     enum Close { UnknownTorrent, BadHeader, MseUnknownKey, MseError, EncryptionRefused,
         HashMismatch, Malformed, Oversize, OtherProtocol, HandshakeTimeout, IdleTimeout,
         OtherTimeout, Eof, Reset, Io, Local, Other, CloseCount };
-    enum Event { Advertised, RequestRx, RequestTx, DataRx, DataTx, RejectRx, RejectTx, Verified, PieceRequestRx, EventCount };
+    enum Event { Advertised, RequestRx, RequestTx, DataRx, DataTx, DataTxAccepted, RejectRx, RejectTx, Verified, PieceRequestRx, EventCount };
     std::uint64_t accepted=0, rejected=0, parsed=0, bound=0, extended=0, freedWithoutClose=0;
     std::uint64_t activeMetadata=0, activeNormal=0, recent=0, recentVerified=0, unknown=0, mismatch=0;
     std::array<std::uint64_t,6> recentAge{};
     std::array<std::uint64_t,CloseCount> closes{};
     std::array<std::uint64_t,EventCount> events{}, eventPeers{};
-    std::uint64_t bytesRx=0, bytesTx=0;
+    std::uint64_t bytesRx=0, bytesTx=0, bytesTxAccepted=0, txMarkerOverflow=0;
     ConnectionDiagnostics::Latency lifetime, unknownLifetime, mseLifetime;
     Frequency ips, rejectedIps, hashes;
     InboundHll sessionIps;
@@ -151,6 +152,7 @@ struct InboundWindow {
         if (!(flags&bit)) { flags|=bit; ++eventPeers[e]; }
         if (e==DataRx) bytesRx+=bytes;
         if (e==DataTx) bytesTx+=bytes;
+        if (e==DataTxAccepted) bytesTxAccepted+=bytes;
     }
     std::string report(Clock::time_point now, const InboundHistory& hist) {
         std::ostringstream o;
@@ -158,7 +160,7 @@ struct InboundWindow {
          <<" accepted="<<accepted<<" adopted="<<accepted-rejected<<" capRejected="<<rejected;
         ips.report(o,"IPs"); rejectedIps.report(o,"RejectedIPs"); hashes.report(o,"Hashes");
         const auto estimate=sessionIps.estimate();
-        o<<" sessionIPsEstimate="<<estimate<<" sessionIPsEstimateDelta="<<estimate-previousEstimate
+        o<<" sessionIPsEstimate="<<estimate<<" sessionIPsEstimateDelta="<<(estimate>=previousEstimate?estimate-previousEstimate:0)
          <<" wireHashParsed="<<parsed<<" handshakeBound="<<bound<<" extendedHandshake="<<extended
          <<" activeMetadata="<<activeMetadata<<" activeNormal="<<activeNormal<<" recentHash="<<recent
          <<" recentVerified="<<recentVerified<<" unknownHash="<<unknown<<" hashMismatch="<<mismatch;
@@ -171,9 +173,10 @@ struct InboundWindow {
         for (unsigned i=0;i<CloseCount;++i) { o<<" "<<reasons[i]<<"="<<closes[i]; closed+=closes[i]; }
         o<<" closed="<<closed<<" freedWithoutClose="<<freedWithoutClose;
         const char* ev[]={"metadataAdvertised","metadataRequestsRx","metadataRequestsTx","metadataDataRx",
-          "metadataDataTxAttempt","metadataRejectRx","metadataRejectTxAttempt","metadataVerified","pieceRequestsRx"};
+          "metadataDataTxQueued","metadataDataTxAccepted","metadataRejectRx","metadataRejectTxAttempt","metadataVerified","pieceRequestsRx"};
         for (unsigned i=0;i<EventCount;++i) o<<" "<<ev[i]<<"="<<events[i]<<" "<<ev[i]<<"PeersFirst="<<eventPeers[i];
-        o<<" metadataBytesRx="<<bytesRx<<" metadataBytesTxAttempt="<<bytesTx;
+        o<<" metadataBytesRx="<<bytesRx<<" metadataBytesTxQueued="<<bytesTx
+         <<" metadataBytesTxAccepted="<<bytesTxAccepted<<" txMarkerOverflow="<<txMarkerOverflow;
         auto latency=[&](const char* n,const ConnectionDiagnostics::Latency& l){
             o<<" "<<n<<"N="<<l.count<<" "<<n<<"SumMs="<<l.sum_ms<<" "<<n<<"MaxMs="<<l.max_ms<<" "<<n<<"Buckets=";
             for(unsigned i=0;i<6;++i) {if(i)o<<',';o<<l.buckets[i];}

@@ -581,13 +581,20 @@ void PeerConnection::send_port(std::uint16_t port) {
     send_message(MessageId::Port, p, 2);
 }
 
-void PeerConnection::send_extended(std::uint8_t ext_id, ByteView payload) {
+void PeerConnection::send_extended(std::uint8_t ext_id, ByteView payload, std::size_t metadata_data_bytes) {
     std::uint8_t header[6];
     write_u32_be(header, std::uint32_t(2 + payload.size()));
     header[4] = std::uint8_t(MessageId::Extended);
     header[5] = ext_id;
     queue(ByteView(header, sizeof(header)));
     if (!payload.empty()) queue(payload);
+    if (inbound_diag_ && metadata_data_bytes && !closed_) {
+        note_inbound(InboundWindow::DataTx, metadata_data_bytes);
+        if (!inbound_tx_markers_) inbound_tx_markers_ = std::make_unique<std::deque<MetadataTxMarker>>();
+        if (inbound_tx_markers_->size() < 256)
+            inbound_tx_markers_->push_back({inbound_written_+tx_.size(),metadata_data_bytes});
+        else ++inbound_diag_->txMarkerOverflow;
+    }
     flush();
 }
 
@@ -620,6 +627,13 @@ void PeerConnection::flush() {
         if (r.status == PeerLink::Status::Ok && r.bytes > 0) {
             last_sent_ = std::chrono::steady_clock::now();
             tx_.pop_front(r.bytes);
+            if (inbound_diag_) {
+                inbound_written_ += r.bytes;
+                if (inbound_tx_markers_) while (!inbound_tx_markers_->empty() && inbound_tx_markers_->front().end<=inbound_written_) {
+                    note_inbound(InboundWindow::DataTxAccepted, inbound_tx_markers_->front().bytes);
+                    inbound_tx_markers_->pop_front();
+                }
+            }
             continue;
         }
         // Nothing accepted: the link is congested and the backlog waits to be told

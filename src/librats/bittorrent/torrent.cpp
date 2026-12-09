@@ -813,9 +813,8 @@ void Torrent::handle_ut_metadata(PeerConnection& pc, ByteView payload) {
             if (msg->piece < pieces) {
                 const std::uint32_t off = msg->piece * kMetadataPieceSize;
                 const std::uint32_t len = (std::min)(kMetadataPieceSize, total - off);
-                pc.note_inbound(InboundWindow::DataTx, len);
                 pc.send_extended(id, ByteView(ext::encode_metadata_data(
-                                            msg->piece, total, ByteView(info.data() + off, len))));
+                                            msg->piece, total, ByteView(info.data() + off, len))), len);
                 return;
             }
         }
