@@ -29,6 +29,7 @@
 #include "librats/bittorrent/mse.h"
 #include "librats/bittorrent/peer_link.h"
 #include "librats/bittorrent/connection_diagnostics.h"
+#include "librats/bittorrent/inbound_diagnostics.h"
 #include "librats/bittorrent/reactor.h"
 #include "librats/bittorrent/types.h"
 #include "librats/core/bytes.h"
@@ -158,6 +159,10 @@ public:
     const ConnectionDiagnostics* diagnostics() const noexcept { return diagnostics_; }
     bool diagnostic_transport_up() const noexcept { return diagnostic_transport_up_; }
     ConnectionDiagnostics::Clock::time_point diagnostic_created() const noexcept { return created_; }
+    void attach_inbound_diagnostics(InboundWindow& window) noexcept { inbound_diag_ = &window; }
+    void note_inbound(InboundWindow::Event e, std::size_t bytes=0) noexcept {
+        if (inbound_diag_) inbound_diag_->note(e, inbound_flags_, bytes);
+    }
     void note_extended_diagnostic() noexcept;
     void note_metadata_source_diagnostic() noexcept;
     void note_metadata_success_diagnostic() noexcept;
@@ -276,6 +281,8 @@ private:
     std::chrono::steady_clock::time_point last_recv_{};  ///< last byte received — idle deadline
     std::chrono::steady_clock::time_point last_sent_{};  ///< last byte sent — keep-alive timer
 
+    InboundWindow* inbound_diag_ = nullptr;
+    std::uint32_t inbound_flags_ = 0;
     ConnectionDiagnostics* diagnostics_ = nullptr;
     bool diagnostic_transport_up_ = false, diagnostic_extended_ = false,
          diagnostic_source_ = false, diagnostic_success_ = false;

@@ -287,6 +287,8 @@ private:
     std::map<InfoHash, std::unique_ptr<Torrent>>      torrents_;
     // TCP metadata/download/inbound, then uTP metadata/download/inbound.
     std::array<ConnectionDiagnostics,6> connection_diagnostics_{};
+    InboundHistory inbound_history_;
+    std::array<InboundWindow,2> inbound_windows_{};
     std::uint64_t outgoing_cap_rejected_ = 0, inbound_tcp_rejected_ = 0,
                   inbound_utp_rejected_ = 0, outgoing_transport_disabled_ = 0;
     ConnectionDiagnostics::Clock::time_point last_connection_report_{};

@@ -715,6 +715,7 @@ void Torrent::handle_ext_handshake(PeerConnection& pc, ByteView payload) {
     auto pe = ext::decode_handshake(payload);
     if (!pe) return;
     pc.note_extended_diagnostic();
+    if (pe->ut_metadata_id && pe->metadata_size) pc.note_inbound(InboundWindow::Advertised);
     mark_metadata_milestone(first_extended_ms_);
     peer_ext_[&pc] = *pe;
     if (metadata_only_ && !has_metadata_) {
@@ -788,15 +789,19 @@ void Torrent::request_metadata(PeerConnection& pc) {
         it->second.metadata_size != metadata_size_) return;
     const auto id = it->second.ut_metadata_id; // send can close and erase peer_ext_
     for (std::uint32_t p = 0; p < metadata_pieces_ && alive(&pc); ++p)
-        if (!metadata_have_[p])
+        if (!metadata_have_[p]) {
+            pc.note_inbound(InboundWindow::RequestTx);
             pc.send_extended(id, ByteView(ext::encode_metadata_request(p)));
+        }
 }
 
 void Torrent::handle_ut_metadata(PeerConnection& pc, ByteView payload) {
     auto msg = ext::decode_metadata(payload);
     if (!msg) return;
 
+    if (msg->type == ext::MetadataType::Reject) pc.note_inbound(InboundWindow::RejectRx);
     if (msg->type == ext::MetadataType::Request) {
+        pc.note_inbound(InboundWindow::RequestRx);
         auto it = peer_ext_.find(&pc);
         const std::uint8_t id = (it != peer_ext_.end()) ? it->second.ut_metadata_id : 0;
         if (id == 0) return;
@@ -807,13 +812,16 @@ void Torrent::handle_ut_metadata(PeerConnection& pc, ByteView payload) {
             if (msg->piece < pieces) {
                 const std::uint32_t off = msg->piece * kMetadataPieceSize;
                 const std::uint32_t len = (std::min)(kMetadataPieceSize, total - off);
+                pc.note_inbound(InboundWindow::DataTx, len);
                 pc.send_extended(id, ByteView(ext::encode_metadata_data(
                                             msg->piece, total, ByteView(info.data() + off, len))));
                 return;
             }
         }
+        pc.note_inbound(InboundWindow::RejectTx);
         pc.send_extended(id, ByteView(ext::encode_metadata_reject(msg->piece)));
     } else if (msg->type == ext::MetadataType::Data) {
+        pc.note_inbound(InboundWindow::DataRx, msg->block.size());
         if (metadata_only_ && metadata_owner_ != &pc) return;
         const auto it = peer_ext_.find(&pc);
         if (it != peer_ext_.end() && it->second.ut_metadata_id != 0 &&

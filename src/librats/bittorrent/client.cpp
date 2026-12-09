@@ -22,6 +22,8 @@ Client::~Client() {
 void Client::open() {
     if (opened_) return;
     opened_ = true;
+    for (auto& w : inbound_windows_) w = InboundWindow{};
+    inbound_history_ = InboundHistory{};
     open_listener();
     report_connection_diagnostics("begin");
     schedule_reap();
@@ -165,11 +167,21 @@ void Client::open_listener() {
 
 void Client::on_accept() {
     for (;;) {
-        // Raw accept so a non-blocking EWOULDBLOCK drain is quiet (accept_client
-        // logs it as an error). nullptr addr: we read the peer address elsewhere.
-        socket_t s = ::accept(listener_, nullptr, nullptr);
+        // Capture the source in the existing accept syscall, including cap rejects.
+        sockaddr_in addr{};
+#ifdef _WIN32
+        int addrlen = sizeof(addr);
+#else
+        socklen_t addrlen = sizeof(addr);
+#endif
+        socket_t s = ::accept(listener_, reinterpret_cast<sockaddr*>(&addr), &addrlen);
         if (!is_valid_socket(s)) break;  // drained (non-blocking listener)
         suppress_sigpipe(s);  // not inherited from the listener; raw accept()
+        char ipbuf[INET_ADDRSTRLEN]{};
+        std::string ip;
+        if (addr.sin_family == AF_INET && inet_ntop(AF_INET, &addr.sin_addr, ipbuf, sizeof(ipbuf))) ip = ipbuf;
+        const bool rejected = connections_.size() >= kMaxConnections;
+        inbound_windows_[0].accept(ip, rejected);
         // Cap total connections so an inbound flood can't exhaust memory / fds (H3).
         // Keep draining the accept queue, but immediately drop anything over the cap.
         if (connections_.size() >= kMaxConnections) {
@@ -182,24 +194,22 @@ void Client::on_accept() {
 
         // Remote source endpoint (for logging / PEX). The peer's *listen* port is
         // learned later from its extended handshake; this is the ephemeral source.
-        std::string ip;
-        std::uint16_t port = 0;
-        if (const std::string ep = get_peer_address(s); !ep.empty()) {
-            const std::size_t colon = ep.rfind(':');
-            if (colon != std::string::npos) {
-                ip   = ep.substr(0, colon);
-                port = std::uint16_t(std::atoi(ep.c_str() + colon + 1));
-            }
-        }
+        const std::uint16_t port = ntohs(addr.sin_port);
 
         adopt_inbound(std::make_unique<TcpPeerLink>(reactor_, s), std::move(ip), port);
     }
 }
 
 void Client::adopt_inbound(std::unique_ptr<PeerLink> link, std::string ip, std::uint16_t port) {
-    auto resolver = [this](const InfoHash& ih, PeerConnection::Binding& out) -> bool {
+    const unsigned window = link->transport() == PeerTransport::Tcp ? 0 : 1;
+    auto resolver = [this, window](const InfoHash& ih, PeerConnection::Binding& out) -> bool {
+        auto& w = inbound_windows_[window];
         auto it = torrents_.find(ih);
-        if (it == torrents_.end() || !it->second) return false;
+        if (it == torrents_.end() || !it->second) {
+            w.classify(ih, inbound_history_, InboundHistory::Clock::now());
+            return false;
+        }
+        if (it->second->is_metadata_only()) ++w.activeMetadata; else ++w.activeNormal;
         out.observer   = it->second.get();
         out.num_pieces = it->second->num_pieces();
         return true;
@@ -217,6 +227,7 @@ void Client::adopt_inbound(std::unique_ptr<PeerLink> link, std::string ip, std::
                                                std::move(resolver), std::move(ip), port,
                                                config_.in_enc_policy, std::move(skey));
     pc->attach_diagnostics(connection_diagnostics_[group], true);
+    pc->attach_inbound_diagnostics(inbound_windows_[window]);
     PeerConnection* raw = pc.get();
     connections_.push_back(std::move(pc));
     update_connection_peaks();
@@ -224,6 +235,7 @@ void Client::adopt_inbound(std::unique_ptr<PeerLink> link, std::string ip, std::
 }
 
 void Client::on_utp_accept(utp::Stream& stream) {
+    inbound_windows_[1].accept(stream.remote().ip.to_string(), connections_.size() >= kMaxConnections);
     // The stream cap is the manager's; this is the session-wide connection cap. A
     // stream we refuse here is simply left without an observer, which is exactly
     // what tells the manager to reap it on its next pass.
@@ -656,6 +668,8 @@ void Client::remove_torrent_impl(const InfoHash& info_hash) {
     // while the torrent is still alive (close() fires on_closed() on it).
     for (auto& pc : connections_)
         if (!pc->closed() && pc->info_hash() == info_hash) pc->close("torrent removed");
+    if (it->second->is_metadata_only())
+        inbound_history_.remember(info_hash, it->second->has_metadata(), InboundHistory::Clock::now());
     torrents_.erase(it);
     // Stop the DHT traversal started for this torrent: its result has no consumer
     // left, and letting it run keeps a lookup alive for a hash we no longer hold.
@@ -760,6 +774,12 @@ void Client::schedule_reap() {
 void Client::report_connection_diagnostics(const char* phase) {
     const auto now = ConnectionDiagnostics::Clock::now();
     last_connection_report_ = now;
+    inbound_history_.prune(now);
+    if (std::string(phase) == "periodic" || std::string(phase) == "final") {
+        LOG_INFO("bt.diag", "BT inbound stats phase=" << phase << " group=tcp_in" << inbound_windows_[0].report(now, inbound_history_));
+        if (inbound_windows_[1].accepted || inbound_windows_[1].lifetime.count || inbound_windows_[1].freedWithoutClose || inbound_windows_[1].parsed || inbound_windows_[1].extended || inbound_windows_[1].sessionIps.estimate())
+            LOG_INFO("bt.diag", "BT inbound stats phase=" << phase << " group=utp_in" << inbound_windows_[1].report(now, inbound_history_));
+    }
     std::array<std::uint64_t,6> active{}, connected{}, handshaken{}, closed_waiting{},
         oldest_prehandshake_ms{}, pending{}, oldest_pending_ms{};
     auto age = [now](auto started) -> std::uint64_t {

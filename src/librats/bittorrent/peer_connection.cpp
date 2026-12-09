@@ -106,19 +106,19 @@ void PeerConnection::on_link_connected() {
 }
 
 void PeerConnection::note_extended_diagnostic() noexcept {
-    if (diagnostics_ && !diagnostic_extended_) { diagnostic_extended_ = true; ++diagnostics_->extended; }
+    if (diagnostics_ && !diagnostic_extended_) { diagnostic_extended_ = true; ++diagnostics_->extended; if (inbound_diag_) ++inbound_diag_->extended; }
 }
 void PeerConnection::note_metadata_source_diagnostic() noexcept {
     if (diagnostics_ && !diagnostic_source_) { diagnostic_source_ = true; ++diagnostics_->metadata_source; }
 }
 void PeerConnection::note_metadata_success_diagnostic() noexcept {
-    if (diagnostics_ && !diagnostic_success_) { diagnostic_success_ = true; ++diagnostics_->metadata_success; }
+    if (diagnostics_ && !diagnostic_success_) { diagnostic_success_ = true; ++diagnostics_->metadata_success; note_inbound(InboundWindow::Verified); }
 }
 
 PeerConnection::~PeerConnection() {
     if (diagnostics_) {
         ++diagnostics_->freed;
-        if (!closed_) ++diagnostics_->freed_without_close;
+        if (!closed_) { ++diagnostics_->freed_without_close; if (inbound_diag_) ++inbound_diag_->freedWithoutClose; }
     }
     // Cancel the tick before we die so its captured `this` can never fire on freed
     // memory. Same reactor thread owns both the timer and this destructor.
@@ -183,6 +183,7 @@ void PeerConnection::send_handshake() {
 void PeerConnection::close(const std::string& reason) {
     if (closed_) return;
     closed_ = true;
+    if (inbound_diag_) inbound_diag_->close(reason, ConnectionDiagnostics::Clock::now()-created_);
     if (diagnostics_) {
         diagnostics_->record_close(reason, diagnostic_transport_up_, handshake_received_);
         if (!diagnostic_transport_up_) diagnostics_->connect_fail.add(ConnectionDiagnostics::Clock::now() - created_);
@@ -380,12 +381,14 @@ bool PeerConnection::parse_handshake() {
 
     InfoHash their_info{};
     std::memcpy(their_info.data(), d + 28, 20);
+    if (inbound_diag_) inbound_diag_->hash(their_info);
 
     // On an obfuscated inbound connection the torrent was already named once, by
     // the stream key in MSE step 3. The handshake must agree with it: a peer that
     // unlocks the RC4 keys with one info-hash and then asks for a different torrent
     // is either broken or probing, and the two must not be allowed to diverge.
     if (encrypted_ && !outgoing_ && their_info != mse_skey_) {
+        if (inbound_diag_) ++inbound_diag_->mismatch;
         close("handshake info-hash does not match the MSE stream key");
         return false;
     }
@@ -410,6 +413,7 @@ bool PeerConnection::parse_handshake() {
     std::memcpy(peer_id_.data(), d + 48, 20);
     rx_.consume(kHandshakeSize);
     handshake_received_ = true;
+    if (inbound_diag_) ++inbound_diag_->bound;
     if (diagnostics_) {
         ++diagnostics_->handshake;
         diagnostics_->handshake_latency.add(ConnectionDiagnostics::Clock::now() - created_);
@@ -480,6 +484,7 @@ void PeerConnection::dispatch(MessageId id, const std::uint8_t* payload, std::ui
         }
         case MessageId::Request: {
             if (len != 12) return bad();
+            note_inbound(InboundWindow::PieceRequestRx);
             if (obs_) obs_->on_request(*this, read_u32_be(payload), read_u32_be(payload + 4),
                                        read_u32_be(payload + 8));
             break;
