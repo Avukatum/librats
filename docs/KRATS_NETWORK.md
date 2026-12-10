@@ -1,6 +1,6 @@
 # librats — сетевые изменения KRats Search
 
-Контрольная точка кода: `b53f6356790d222c0cef497d65e3eb1d8c2fb497`, ветка `bep33-rats-search-v16-dev`. Документ описывает отличия форка, не заменяет [ARCHITECTURE.md](../ARCHITECTURE.md) оригинала. Прикладная политика, отчёты и планы — в [rats-search](https://github.com/Avukatum/rats-search/tree/bep33-v16-dev). Статическая сверка ключевых механизмов проведена при аудите; натурная стабильность не установлена.
+Контрольная точка сетевых алгоритмов v21.1: `b53f6356790d222c0cef497d65e3eb1d8c2fb497`; код диагностики v21.2: `301d6bfacf1017e0f8bb8823a09715a74c555b1a`, ветка `bep33-rats-search-v16-dev`. Документ описывает отличия форка, не заменяет [ARCHITECTURE.md](../ARCHITECTURE.md) оригинала. Прикладная политика, отчёты и планы — в [rats-search](https://github.com/Avukatum/rats-search/tree/bep33-v16-dev). Статическая сверка ключевых механизмов проведена при аудите; натурная стабильность не установлена.
 
 ## DHT и BEP33
 - [scrape.h](../src/librats/dht/scrape.h), [find_peers.cpp](../src/librats/dht/find_peers.cpp), [node.cpp](../src/librats/dht/node.cpp): get_peers scrape=1, отдельные 256-байтные BFsd/BFpe, побитовое OR, оценка мощности множества по заполнению; насыщенные/почти насыщенные фильтры не дают надёжной оценки. Это уникальные IP в ответивших узлах, не все клиенты; отсутствие ответа не равно нулю.

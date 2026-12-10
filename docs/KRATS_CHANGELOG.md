@@ -16,7 +16,9 @@
 | v20 | 6dd48e6c2757bbd5d66b3e913a528f913e351575 — inbound diagnostics | [история](https://github.com/Avukatum/rats-search/blob/1a8ef2f7488d5d5a8f6ecbc8e59046356305492d/docs/archive/DEVELOPMENT-v21.1-original.md#L1059-L1076) |
 | v21/v21.1 | b53f6356790d222c0cef497d65e3eb1d8c2fb497 — omit BEP10 listen port for metadata-only | [история](https://github.com/Avukatum/rats-search/blob/1a8ef2f7488d5d5a8f6ecbc8e59046356305492d/docs/archive/DEVELOPMENT-v21.1-original.md#L1126-L1186) |
 
-Текущая интеграционная ревизия приложения: b53f6356790d222c0cef497d65e3eb1d8c2fb497. [Сетевые механизмы](KRATS_NETWORK.md). Сборка приложения Windows на 6120bf4 прошла CI; независимую полную приёмку библиотеки на Linux и натурный A/B не заявляем.
+Интеграционная ревизия приложения v21.1: b53f6356790d222c0cef497d65e3eb1d8c2fb497. [Сетевые механизмы](KRATS_NETWORK.md). Сборка приложения Windows на 6120bf4 прошла CI; независимую полную приёмку библиотеки на Linux и натурный A/B не заявляем.
 
 ## v21.2 — оптимизация диагностики
 Добавлены отдельный INFO detail gate временных BEP9-задач, накопительные агрегаты milestones, opt-in буферизация вывода. Код протоколов и лимиты не менялись. Проверка CI/натурная не выполнена.
+
+Ревизия кода диагностики / gitlink v21.2: 301d6bfacf1017e0f8bb8823a09715a74c555b1a; последующие документальные коммиты не требуют изменения gitlink.
