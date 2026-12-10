@@ -601,7 +601,8 @@ Torrent* Client::add_magnet_impl(const std::string& magnet_uri, const std::strin
     // set if a resume file exists next to the download.
     if (resume && raw->try_load_resume_data())
         LOG_INFO("bt.client", "restored resume data for " << short_hash(ih));
-    LOG_INFO("bt.client", "added magnet" << (resume ? " (resumed) " : " ") << short_hash(ih) << " → " << path);
+    if (!metadata_only || librats::Logger::getInstance().metadata_detail_enabled())
+        LOG_INFO("bt.client", "added magnet" << (resume ? " (resumed) " : " ") << short_hash(ih) << " → " << path);
     raw->start();
     return raw;
 }
@@ -655,7 +656,8 @@ void Client::remove_torrent(const InfoHash& info_hash, bool /*delete_files*/) {
 void Client::remove_torrent_impl(const InfoHash& info_hash) {
     auto it = torrents_.find(info_hash);
     if (it == torrents_.end()) return;
-    LOG_INFO("bt.client", "removed torrent " << short_hash(info_hash));
+    if (!it->second->is_metadata_only() || librats::Logger::getInstance().metadata_detail_enabled())
+        LOG_INFO("bt.client", "removed torrent " << short_hash(info_hash));
     cancel_pending_for(*it->second, true);
     it->second->stop();  // closes the peers the torrent has registered in its peer list
     // stop() only closes connections the torrent knows about (its peers_ list). An
@@ -772,6 +774,7 @@ void Client::schedule_reap() {
 }
 
 void Client::report_connection_diagnostics(const char* phase) {
+    Torrent::report_metadata_diagnostics(phase);
     const auto now = ConnectionDiagnostics::Clock::now();
     last_connection_report_ = now;
     inbound_history_.prune(now);

@@ -70,6 +70,25 @@ public:
         return level >= min_level_.load(std::memory_order_relaxed);
     }
     
+    // Independent INFO-level detail for temporary metadata jobs. Standalone
+    // librats retains its original detail unless the application opts out.
+    void set_metadata_detail_enabled(bool enabled) {
+        metadata_detail_.store(enabled, std::memory_order_relaxed);
+    }
+    bool metadata_detail_enabled() const {
+        return metadata_detail_.load(std::memory_order_relaxed);
+    }
+    void set_buffered_file_logging(bool enabled) {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (log_file_.is_open()) log_file_.flush();
+        buffered_file_ = enabled;
+    }
+    void flush() {
+        std::lock_guard<std::mutex> lock(mutex_);
+        if (log_file_.is_open()) log_file_.flush();
+        last_flush_ = std::chrono::steady_clock::now();
+    }
+
     // Enable/disable colors
     void set_colors_enabled(bool enabled) {
         std::lock_guard<std::mutex> lock(mutex_);
@@ -170,7 +189,8 @@ public:
         return;
 #endif
 
-        // Prepare console output with colors
+        // Do not format a console line when there is no console sink.
+        if (console_logging_enabled_) {
         std::ostringstream console_oss;
         
         // Add timestamp if enabled
@@ -220,6 +240,7 @@ public:
             }
         }
         
+        }
         // Also write to file if file logging is enabled
         if (file_logging_enabled_ && log_file_.is_open()) {
             write_to_file(level, module, message);
@@ -375,8 +396,12 @@ private:
         
         std::string log_line = file_oss.str();
         log_file_ << log_line;
-        log_file_.flush();
-        
+        const auto now_steady = std::chrono::steady_clock::now();
+        if (!buffered_file_ || level >= LogLevel::WARN ||
+            now_steady - last_flush_ >= std::chrono::seconds(1)) {
+            log_file_.flush();
+            last_flush_ = now_steady;
+        }
         current_file_size_ += log_line.length();
     }
     
@@ -459,6 +484,9 @@ private:
     
     mutable std::mutex mutex_;
     std::atomic<LogLevel> min_level_;
+    std::atomic<bool> metadata_detail_{true};
+    bool buffered_file_ = false;
+    std::chrono::steady_clock::time_point last_flush_{};
     bool colors_enabled_;
     bool timestamps_enabled_;
     bool is_terminal_;
@@ -503,3 +531,6 @@ private:
 #define LOG_ERROR(module, message) RATS_LOG_AT(librats::LogLevel::ERROR, module, message)
 
  
+// Metadata-only high-volume events, independent of global DEBUG.
+#define LOG_META_DETAIL(module, message) \
+    do { if (librats::Logger::getInstance().metadata_detail_enabled()) { LOG_INFO(module, message); } } while (0)

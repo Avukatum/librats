@@ -5,11 +5,39 @@
 #include "librats/util/fs.h"
 
 #include <algorithm>
+#include <array>
+#include <mutex>
 #include <chrono>
 #include <cstdlib>
 #include <unordered_map>
 
 namespace librats::bittorrent {
+namespace {
+// Process-wide cumulative totals: bounded memory, no peer IDs. A mutex also
+// covers applications using more than one Client/reactor.
+struct MetadataTotals {
+    std::mutex mutex;
+    std::array<std::uint64_t,10> reached{}, sumMs{}, maxMs{};
+    std::array<std::uint64_t,6> lifetimeHistogram{};
+    std::uint64_t jobs=0, lifetimeMs=0, verificationUs=0, verificationAttempts=0;
+};
+MetadataTotals& metadata_totals() { static MetadataTotals totals; return totals; }
+}
+void Torrent::report_metadata_diagnostics(const char* phase) {
+    auto& t = metadata_totals();
+    std::lock_guard<std::mutex> lock(t.mutex);
+    LOG_INFO("bt.diag", "BT metadata totals phase=" << phase << " scope=process jobs=" << t.jobs
+        << " lifetimeMs=" << t.lifetimeMs << " verificationUs=" << t.verificationUs
+        << " verificationAttempts=" << t.verificationAttempts
+        << " lifetimeLe1s=" << t.lifetimeHistogram[0] << " lifetimeLe5s=" << t.lifetimeHistogram[1]
+        << " lifetimeLe10s=" << t.lifetimeHistogram[2] << " lifetimeLe20s=" << t.lifetimeHistogram[3]
+        << " lifetimeLe60s=" << t.lifetimeHistogram[4] << " lifetimeGt60s=" << t.lifetimeHistogram[5]);
+    const char* names[] = {"firstPeer","firstDial","firstTcp","firstHandshake","firstExtended",
+                           "firstSource","firstPiece","firstVerify","complete","lifetime"};
+    for (std::size_t i=0; i<t.reached.size(); ++i)
+        LOG_INFO("bt.diag", "BT metadata milestone totals phase=" << phase << " scope=process stage=" << names[i]
+            << " reached=" << t.reached[i] << " sumMs=" << t.sumMs[i] << " maxMs=" << t.maxMs[i]);
+}
 
 Torrent::Torrent(Reactor& reactor, TorrentHost& host, TorrentInfo info, std::string save_path)
     : reactor_(reactor)
@@ -23,7 +51,26 @@ Torrent::~Torrent() {
     // tracker workers, and a completion a worker posts during that join lands in
     // the reactor queue after `this` is gone — the guard in post() drops it.
     if (metadata_only_) {
-        LOG_INFO("bt.meta", "Metadata milestones hash=" << to_hex(info_hash())
+        const auto lifetime = metadata_elapsed_ms();
+        {
+            auto& t = metadata_totals();
+            std::lock_guard<std::mutex> lock(t.mutex);
+            const std::int64_t times[] = {first_peer_ms_, first_dial_ms_, first_tcp_ms_, first_handshake_ms_,
+                first_extended_ms_, first_source_ms_, first_piece_ms_, first_verify_ms_, completed_ms_, lifetime};
+            ++t.jobs;
+            t.lifetimeMs += lifetime;
+            t.verificationUs += verification_us_;
+            t.verificationAttempts += verification_attempts_;
+            ++t.lifetimeHistogram[lifetime <= 1000 ? 0 : lifetime <= 5000 ? 1 :
+                lifetime <= 10000 ? 2 : lifetime <= 20000 ? 3 : lifetime <= 60000 ? 4 : 5];
+            for (std::size_t i=0; i<t.reached.size(); ++i) if (times[i] >= 0) {
+                ++t.reached[i];
+                const auto ms = static_cast<std::uint64_t>(times[i]);
+                t.sumMs[i] += ms;
+                t.maxMs[i] = (std::max)(t.maxMs[i], ms);
+            }
+        }
+        LOG_META_DETAIL("bt.meta", "Metadata milestones hash=" << to_hex(info_hash())
             << " lifetimeMs=" << metadata_elapsed_ms() << " firstPeerMs=" << first_peer_ms_
             << " firstDialMs=" << first_dial_ms_ << " firstTcpMs=" << first_tcp_ms_
             << " firstHandshakeMs=" << first_handshake_ms_ << " firstExtendedMs=" << first_extended_ms_
@@ -70,7 +117,8 @@ void Torrent::start() {
     } else {
         // Magnet: no metadata yet — fetch the info dict from peers (BEP 9) first.
         state_ = State::Metadata;
-        LOG_INFO("bt.torrent", short_hash(info_hash()) << " → Metadata (magnet, awaiting info dict)");
+        if (!metadata_only_ || librats::Logger::getInstance().metadata_detail_enabled())
+            LOG_INFO("bt.torrent", short_hash(info_hash()) << " → Metadata (magnet, awaiting info dict)");
     }
 
     // Trackers come from the .torrent or the magnet link; announce to find peers
@@ -92,7 +140,8 @@ void Torrent::stop() {
     if (metadata_observer_) { auto observer = std::move(metadata_observer_); observer(has_metadata_ ? &info_ : nullptr); }
     if (metadata_only_ && !has_metadata_ && on_metadata_failed_)
         on_metadata_failed_("metadata cancelled");
-    LOG_INFO("bt.torrent", short_hash(info_hash()) << " stopped (" << peers_.size() << " peers)");
+    if (!metadata_only_ || librats::Logger::getInstance().metadata_detail_enabled())
+        LOG_INFO("bt.torrent", short_hash(info_hash()) << " stopped (" << peers_.size() << " peers)");
     if (tick_timer_ != kInvalidTimerId) { reactor_.cancel(tick_timer_); tick_timer_ = kInvalidTimerId; }
     if (trackers_) {
         announce_trackers(TrackerEvent::Stopped);  // tell trackers we're leaving (H12)
@@ -276,7 +325,7 @@ void Torrent::tick() {
         ((tick_count_ == 4 && !metadata_source_available_) || tick_count_ == 8);
     if ((!prefer_dht_node_ && tick_count_ % 30 == 1) ||
         (metadata_only_ && !has_metadata_ && direct_fallback)) {
-        if (prefer_dht_node_) LOG_INFO("bt.meta", short_hash(info_hash()) << " BEP51 DHT fallback");
+        if (prefer_dht_node_) LOG_META_DETAIL("bt.meta", short_hash(info_hash()) << " BEP51 DHT fallback");
         LOG_DEBUG("bt.torrent", short_hash(info_hash()) << " → DHT get_peers");
         host_.find_peers_via_dht(info_hash(), dht_peer_sink());
     }
@@ -331,7 +380,7 @@ void Torrent::on_handshake(PeerConnection& pc, const InfoHash&, const PeerId&) {
     peer_list_.set_connected(pc.remote_ip(), pc.remote_port(), pc.encrypted(), pc.transport());
     // Milestone: the first peer on a torrent is worth an INFO line; the rest are
     // routine (each peer's handshake is already logged at DEBUG in bt.peer).
-    if (peers_.size() == 1)
+    if (peers_.size() == 1 && (!metadata_only_ || librats::Logger::getInstance().metadata_detail_enabled()))
         LOG_INFO("bt.torrent", short_hash(info_hash()) << " first peer connected "
                                << pc.remote_ip() << ':' << pc.remote_port());
 
@@ -873,7 +922,8 @@ void Torrent::try_complete_metadata() {
         if (metadata_only_ && metadata_owner_) metadata_owner_->note_metadata_success_diagnostic();
         has_metadata_ = true;
         refresh_metadata_source();
-        LOG_INFO("bt.meta", short_hash(info_hash()) << " ✓ metadata resolved: \"" << info_.name()
+        if (!metadata_only_ || librats::Logger::getInstance().metadata_detail_enabled())
+            LOG_INFO("bt.meta", short_hash(info_hash()) << " ✓ metadata resolved: \"" << info_.name()
                             << "\" " << info_.num_pieces() << " pieces, " << info_.total_size() << " bytes");
         if (metadata_observer_) { auto observer = std::move(metadata_observer_); observer(&info_); }
         if (on_metadata_) on_metadata_(info_);

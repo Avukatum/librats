@@ -263,7 +263,7 @@ void Bittorrent::fetch_metadata_impl(const std::string& info_hash_hex, const std
             auto owned = state->owner.lock();
             if (!owned || !owned->load(std::memory_order_acquire)) return;
             if (auto* t = client_->get_torrent(ih); t && t->is_metadata_only()) {
-                if (!success) LOG_INFO("bt.meta", bittorrent::to_hex(ih) << " metadata ended at " << t->metadata_stage());
+                if (!success) LOG_META_DETAIL("bt.meta", bittorrent::to_hex(ih) << " metadata ended at " << t->metadata_stage());
                 client_->remove_torrent(ih);
             }
         });

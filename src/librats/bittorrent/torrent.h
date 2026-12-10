@@ -79,6 +79,7 @@ public:
 
     Torrent(Reactor& reactor, TorrentHost& host, TorrentInfo info, std::string save_path);
     ~Torrent() override;
+    static void report_metadata_diagnostics(const char* phase);
 
     Torrent(const Torrent&) = delete;
     Torrent& operator=(const Torrent&) = delete;
