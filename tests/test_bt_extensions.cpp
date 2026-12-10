@@ -1,4 +1,5 @@
 #include <gtest/gtest.h>
+#include <string>
 
 #include "librats/bittorrent/extensions.h"
 
@@ -99,4 +100,17 @@ TEST(BtExtensions, PexSkipsNonIpv4) {
     ASSERT_TRUE(msg.has_value());
     ASSERT_EQ(msg->added.size(), 1u);  // the bogus one was dropped on encode
     EXPECT_EQ(msg->added[0].ip, "8.8.8.8");
+}
+
+TEST(BtExtensions, ZeroPortOmitsWireField) {
+    const Bytes hs = ext::encode_handshake(0, 0);
+    const std::string wire(hs.begin(), hs.end());
+    EXPECT_EQ(wire.find("1:p"), std::string::npos);
+    auto pe = ext::decode_handshake(ByteView(hs));
+    ASSERT_TRUE(pe.has_value());
+    EXPECT_EQ(pe->listen_port, 0u);
+    EXPECT_EQ(pe->ut_metadata_id, ext::kUtMetadataLocalId);
+    EXPECT_EQ(pe->ut_pex_id, ext::kUtPexLocalId);
+    const Bytes normal = ext::encode_handshake(0, 50111);
+    EXPECT_NE(std::string(normal.begin(), normal.end()).find("1:pi50111e"), std::string::npos);
 }
