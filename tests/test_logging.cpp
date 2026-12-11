@@ -7,6 +7,10 @@
 #include <fstream>
 #include <sstream>
 #include <string>
+#include <filesystem>
+#include <thread>
+#include <chrono>
+#include <vector>
 
 using namespace librats;
 
@@ -45,6 +49,7 @@ protected:
     }
 
     void TearDown() override {
+        log.set_buffered_file_logging(false);
         log.set_file_logging_enabled(false);  // close the handle before deleting
         log.set_log_file_path("");
         log.set_log_level(LogLevel::INFO);
@@ -154,3 +159,87 @@ TEST_F(LoggingTest, RotateOnStartupRotatesExistingLog) {
     EXPECT_TRUE(contains(read_file(path + ".1"), "previous session line"));
     EXPECT_TRUE(contains(read_file(path), "fresh session"));  // new file holds the new line
 }
+
+TEST_F(LoggingTest, PhysicalSizeAndOrderWithBufferedConcurrentWrites) {
+    log.set_log_rotation_size(512);
+    log.set_log_retention_count(4);
+    log.set_buffered_file_logging(true);
+    enable_file();
+    // Four archives plus active file suffice for the complete small sequence.
+    const std::string filler(45, 'x');
+    std::vector<std::thread> writers;
+    for (int w = 0; w < 2; ++w) {
+        writers.emplace_back([&, w] {
+            for (int i = 0; i < 10; ++i)
+                LOG_INFO("rot", "record-" << w << "-" << i << "-end " << filler << "\nsecond-line");
+        });
+    }
+    for (auto& writer : writers) writer.join();
+    log.set_file_logging_enabled(false);
+    std::string all;
+    for (int i = 4; i >= 0; --i) {
+        const auto name = i ? path + "." + std::to_string(i) : path;
+        if (!std::filesystem::exists(name)) continue;
+        const auto bytes = read_file(name);
+        EXPECT_LE(bytes.size(), 512u + 160u);
+        all += bytes;
+    }
+    EXPECT_TRUE(std::filesystem::exists(path + ".1"));
+    for (int w = 0; w < 2; ++w) {
+        size_t last = 0;
+        for (int i = 0; i < 10; ++i) {
+            const auto token = "record-" + std::to_string(w) + "-" + std::to_string(i) + "-end";
+            const auto pos = all.find(token);
+            ASSERT_NE(pos, std::string::npos);
+            EXPECT_GE(pos, last);
+            EXPECT_EQ(all.find(token, pos + token.size()), std::string::npos);
+            last = pos;
+        }
+    }
+}
+
+TEST_F(LoggingTest, RotationFailurePreservesActiveFileAndRecovers) {
+    log.set_log_rotation_size(1);
+    log.set_log_retention_count(2);
+    // An occupied non-file destination must not be deleted.
+    ASSERT_TRUE(std::filesystem::create_directory(path + ".1"));
+    enable_file();
+    LOG_INFO("rot", "before-block");
+    LOG_INFO("rot", "while-blocked");
+    LOG_INFO("rot", "still-blocked");
+    log.flush();
+    EXPECT_TRUE(std::filesystem::is_directory(path + ".1"));
+    EXPECT_TRUE(contains(read_file(path), "before-block"));
+    EXPECT_TRUE(contains(read_file(path), "while-blocked"));
+    EXPECT_TRUE(contains(read_file(path), "still-blocked"));
+    EXPECT_TRUE(contains(read_file(path), "Log rotation deferred"));
+    ASSERT_TRUE(std::filesystem::remove(path + ".1"));
+    std::this_thread::sleep_for(std::chrono::milliseconds(5100));
+    LOG_INFO("rot", "after-recovery");
+    log.set_file_logging_enabled(false);
+    EXPECT_TRUE(contains(read_file(path + ".1"), "still-blocked"));
+    EXPECT_TRUE(contains(read_file(path), "Log rotation recovered"));
+    EXPECT_TRUE(contains(read_file(path), "after-recovery"));
+}
+
+#ifdef _WIN32
+TEST_F(LoggingTest, ActiveFileLockedAgainstRename) {
+    log.set_log_rotation_size(1);
+    log.set_log_retention_count(2);
+    enable_file();
+    LOG_INFO("rot", "before-lock");
+    log.flush();
+    HANDLE handle = CreateFileA(path.c_str(), GENERIC_READ,
+        FILE_SHARE_READ | FILE_SHARE_WRITE, nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+    ASSERT_NE(handle, INVALID_HANDLE_VALUE);
+    LOG_INFO("rot", "while-locked");
+    log.flush();
+    EXPECT_TRUE(contains(read_file(path), "while-locked"));
+    CloseHandle(handle);
+    std::this_thread::sleep_for(std::chrono::milliseconds(5100));
+    LOG_INFO("rot", "after-unlock");
+    log.set_file_logging_enabled(false);
+    EXPECT_TRUE(contains(read_file(path + ".1"), "while-locked"));
+    EXPECT_TRUE(contains(read_file(path), "after-unlock"));
+}
+#endif

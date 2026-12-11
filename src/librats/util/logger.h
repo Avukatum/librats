@@ -10,6 +10,9 @@
 #include <cstdint>
 #include <fstream>
 #include <atomic>
+#include <algorithm>
+#include <filesystem>
+#include <system_error>
 #include "librats/util/fs.h"
 
 #ifdef _WIN32
@@ -125,6 +128,13 @@ public:
     
     void set_log_file_path(const std::string& path) {
         std::lock_guard<std::mutex> lock(mutex_);
+        if (log_file_path_ != path) {
+            rotation_next_ = -1;
+            rotation_retry_at_ = {};
+            open_retry_at_ = {};
+            rotation_notice_.clear();
+            rotation_had_error_ = false;
+        }
         log_file_path_ = path;
         if (file_logging_enabled_) {
             close_log_file();
@@ -183,7 +193,7 @@ public:
                                 module.empty() ? "librats" : module.c_str(),
                                 "%s", message.c_str());
         }
-        if (file_logging_enabled_ && log_file_.is_open()) {
+        if (file_logging_enabled_) {
             write_to_file(level, module, message);
         }
         return;
@@ -242,7 +252,7 @@ public:
         
         }
         // Also write to file if file logging is enabled
-        if (file_logging_enabled_ && log_file_.is_open()) {
+        if (file_logging_enabled_) {
             write_to_file(level, module, message);
         }
     }
@@ -359,13 +369,28 @@ private:
     
     // File logging methods
     void write_to_file(LogLevel level, const std::string& module, const std::string& message) {
+        const auto now = std::chrono::steady_clock::now();
+        if (!log_file_.is_open() && now >= open_retry_at_)
+            open_log_file();
         if (!log_file_.is_open()) return;
-        
-        // Check if rotation is needed
-        if (max_log_file_size_ > 0 && current_file_size_ >= max_log_file_size_) {
+
+        if (now >= rotation_retry_at_ &&
+            (rotation_next_ >= 0 ||
+             (max_log_file_size_ > 0 && current_file_size_ >= max_log_file_size_))) {
             rotate_log_files();
         }
-        
+        if (!log_file_.is_open()) return;
+
+        if (!rotation_notice_.empty()) {
+            const auto notice = format_file_line(LogLevel::WARN, "Logger", rotation_notice_);
+            append_file_line(LogLevel::WARN, notice);
+            rotation_notice_.clear();
+        }
+        append_file_line(level, format_file_line(level, module, message));
+    }
+
+    std::string format_file_line(LogLevel level, const std::string& module,
+                                 const std::string& message) {
         std::ostringstream file_oss;
         
         // Add timestamp (always enabled for file logs)
@@ -394,7 +419,10 @@ private:
         // Add message
         file_oss << " " << message << std::endl;
         
-        std::string log_line = file_oss.str();
+        return file_oss.str();
+    }
+
+    void append_file_line(LogLevel level, const std::string& log_line) {
         log_file_ << log_line;
         const auto now_steady = std::chrono::steady_clock::now();
         if (!buffered_file_ || level >= LogLevel::WARN ||
@@ -402,7 +430,13 @@ private:
             log_file_.flush();
             last_flush_ = now_steady;
         }
-        current_file_size_ += log_line.length();
+        if (log_file_) {
+            current_file_size_ += log_line.length();
+#ifdef _WIN32
+            // The text stream translates each LF to CRLF, including embedded LF.
+            current_file_size_ += static_cast<size_t>(std::count(log_line.begin(), log_line.end(), '\n'));
+#endif
+        }
     }
     
     void open_log_file() {
@@ -423,7 +457,7 @@ private:
         if (rotate_on_startup_ && !startup_rotation_done_) {
             // Check if the log file exists and has content
             if (file_exists(log_file_path_.c_str())) {
-                std::ifstream check_file(log_file_path_, std::ios::ate);
+                std::ifstream check_file(log_file_path_, std::ios::binary | std::ios::ate);
                 if (check_file.is_open() && check_file.tellg() > 0) {
                     check_file.close();
                     rotate_log_files_impl();
@@ -432,12 +466,23 @@ private:
             startup_rotation_done_ = true;
         }
         
+        log_file_.clear();
         log_file_.open(log_file_path_, std::ios::app);
         if (log_file_.is_open()) {
-            // Get current file size
-            log_file_.seekp(0, std::ios::end);
-            current_file_size_ = static_cast<size_t>(log_file_.tellp());
-            log_file_.seekp(0, std::ios::end); // Ensure we're at the end for appending
+            // Physical bytes, not a text-mode stream position.
+            std::error_code ec;
+            const auto bytes = std::filesystem::file_size(log_file_path_, ec);
+            if (!ec) {
+                current_file_size_ = static_cast<size_t>(bytes);
+            } else {
+                log_file_.seekp(0, std::ios::end);
+                const auto pos = log_file_.tellp();
+                if (pos >= 0) current_file_size_ = static_cast<size_t>(pos);
+            }
+            open_retry_at_ = {};
+        } else {
+            open_retry_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            std::cerr << "[Logger] Cannot reopen log file: " << log_file_path_ << '\n';
         }
     }
     
@@ -458,30 +503,79 @@ private:
         open_log_file();
     }
     
-    // Internal rotation implementation - does not close/open files
-    // Called directly when we need to rotate before opening (e.g., on startup)
+    // Do not skip a failed step: a retry resumes this shift, rather than
+    // shifting an already shifted archive a second time and discarding history.
+    void rotation_failed(const std::string& action, const std::error_code& ec) {
+        rotation_retry_at_ = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        rotation_notice_ = "Log rotation deferred: " + action + ": " + ec.message();
+        rotation_had_error_ = true;
+        std::cerr << "[Logger] " << rotation_notice_ << '\n';
+    }
+
+    // Only regular files are eligible. Never remove a directory or a link.
+    bool rotation_file(const std::string& path, bool& exists) {
+        std::error_code ec;
+        const auto status = std::filesystem::symlink_status(path, ec);
+        if (ec == std::errc::no_such_file_or_directory ||
+            (!ec && status.type() == std::filesystem::file_type::not_found)) {
+            exists = false;
+            return true;
+        }
+        if (ec || !std::filesystem::is_regular_file(status)) {
+            rotation_failed("inspect " + path, ec ? ec :
+                std::make_error_code(std::errc::invalid_argument));
+            return false;
+        }
+        exists = true;
+        return true;
+    }
+
+    // Internal rotation: close/open is owned by the caller. On failure keep the
+    // active file and continue appending until the next bounded retry.
     void rotate_log_files_impl() {
         if (log_file_path_.empty() || max_log_files_ <= 0) return;
-        
-        // Move existing log files
-        for (int i = max_log_files_ - 1; i >= 1; i--) {
-            std::string old_name = log_file_path_ + "." + std::to_string(i);
-            std::string new_name = log_file_path_ + "." + std::to_string(i + 1);
-            
-            // std::rename() does not replace an existing destination on Windows,
-            // so clear the target first - not just the oldest file.
-            std::remove(new_name.c_str());
-            
-            // Rename old file to new name
-            std::rename(old_name.c_str(), new_name.c_str());
+        if (rotation_next_ < 0) {
+            rotation_count_ = max_log_files_;
+            rotation_next_ = rotation_count_ - 1;
         }
-        
-        // Move current log file to .1
-        std::string backup_name = log_file_path_ + ".1";
-        std::remove(backup_name.c_str());
-        std::rename(log_file_path_.c_str(), backup_name.c_str());
+        for (; rotation_next_ >= 0; --rotation_next_) {
+            const int i = rotation_next_;
+            const std::string from = i == 0 ? log_file_path_ :
+                log_file_path_ + "." + std::to_string(i);
+            const std::string to = log_file_path_ + "." + std::to_string(i + 1);
+            bool source_exists = false, target_exists = false;
+            if (!rotation_file(from, source_exists)) return;
+            if (!source_exists) continue;
+            if (!rotation_file(to, target_exists)) return;
+            std::error_code ec;
+            if (target_exists) {
+                // Only the oldest archive is disposable. Other occupied
+                // destinations mean a shift has not completed safely.
+                if (i + 1 != rotation_count_) {
+                    rotation_failed("destination already exists " + to,
+                        std::make_error_code(std::errc::file_exists));
+                    return;
+                }
+                std::filesystem::remove(to, ec);
+                if (ec) {
+                    rotation_failed("remove " + to, ec);
+                    return;
+                }
+            }
+            std::filesystem::rename(from, to, ec);
+            if (ec) {
+                rotation_failed("rename " + from + " -> " + to, ec);
+                return;
+            }
+        }
+        rotation_retry_at_ = {};
+        if (rotation_had_error_) {
+            rotation_notice_ = "Log rotation recovered";
+            std::cerr << "[Logger] " << rotation_notice_ << '\n';
+            rotation_had_error_ = false;
+        }
     }
-    
+
     mutable std::mutex mutex_;
     std::atomic<LogLevel> min_level_;
     std::atomic<bool> metadata_detail_{true};
@@ -501,6 +595,12 @@ private:
     size_t max_log_file_size_;
     int max_log_files_;
     size_t current_file_size_;
+    int rotation_next_ = -1;
+    int rotation_count_ = 0;
+    bool rotation_had_error_ = false;
+    std::chrono::steady_clock::time_point rotation_retry_at_{};
+    std::chrono::steady_clock::time_point open_retry_at_{};
+    std::string rotation_notice_;
     
     // Rotate on startup members
     bool rotate_on_startup_;
